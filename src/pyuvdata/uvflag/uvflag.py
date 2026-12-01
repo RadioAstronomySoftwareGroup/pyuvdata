@@ -13,6 +13,7 @@ import h5py
 import numpy as np
 
 from .. import Telescope, UVCal, UVData, parameter as uvp, utils
+from ..utils.io import hdf5 as hdf5_utils
 from ..uvbase import UVBase
 
 __all__ = ["UVFlag", "flags2waterfall", "and_rows_cols"]
@@ -794,17 +795,16 @@ class UVFlag(UVBase):
                     raise ValueError(
                         "All antennas in ant_2_array must be in antenna_numbers."
                     )
-        elif self.type == "antenna":
-            if self.telescope.antenna_numbers is not None:
-                missing_ants = self.ant_array[
-                    ~np.isin(self.ant_array, self.telescope.antenna_numbers)
-                ]
-                if missing_ants.size > 0:
-                    raise ValueError(
-                        "All antennas in ant_array must be in antenna_numbers. "
-                        "The antennas in ant_array that are missing in antenna_numbers "
-                        f"are: {missing_ants}"
-                    )
+        elif self.type == "antenna" and self.telescope.antenna_numbers is not None:
+            missing_ants = self.ant_array[
+                ~np.isin(self.ant_array, self.telescope.antenna_numbers)
+            ]
+            if missing_ants.size > 0:
+                raise ValueError(
+                    "All antennas in ant_array must be in antenna_numbers. "
+                    "The antennas in ant_array that are missing in antenna_numbers "
+                    f"are: {missing_ants}"
+                )
 
         # Check that all values in flex_spw_id_array are entries in the spw_array
         if not np.all(np.isin(self.flex_spw_id_array, self.spw_array)):
@@ -3367,14 +3367,7 @@ class UVFlag(UVBase):
 
             # write out extra keywords if it exists and has elements
             if self.extra_keywords:
-                extra_keywords = header.create_group(
-                    "extra_keywords"
-                )  # create spot in header
-                for k in self.extra_keywords:
-                    if isinstance(self.extra_keywords[k], str):
-                        extra_keywords[k] = np.bytes_(self.extra_keywords[k])
-                    else:
-                        extra_keywords[k] = self.extra_keywords[k]
+                hdf5_utils.write_extra_keywords(self.extra_keywords, header)
 
             header["history"] = np.bytes_(self.history)
 

@@ -3,6 +3,7 @@
 
 """Tests for calfits object"""
 
+import mmap
 import os
 
 import numpy as np
@@ -16,6 +17,37 @@ from pyuvdata.testing import check_warnings
 
 from ..utils.test_coordinates import frame_selenoid, selenoids
 from . import extend_jones_axis, time_array_to_time_range
+
+
+def _is_memmapped(arr):
+    """Whether arr is a view into a memory-mapped file."""
+    while arr is not None:
+        if isinstance(arr, np.memmap | mmap.mmap):
+            return True
+        arr = getattr(arr, "base", None)
+    return False
+
+
+@pytest.mark.filterwarnings("ignore:telescope_location, antenna_positions")
+@pytest.mark.parametrize("caltype", ["gain", "delay"])
+def test_read_not_memmapped(caltype, gain_data, delay_data, tmp_path):
+    """The arrays read from a calfits file are in memory, not mapped from the file."""
+    cal_in = gain_data if caltype == "gain" else delay_data
+    cal_in.total_quality_array = np.ones(
+        cal_in._total_quality_array.expected_shape(cal_in)
+    )
+    write_file = str(tmp_path / "outtest.fits")
+    cal_in.write_calfits(write_file, clobber=True)
+
+    cal_out = UVCal.from_file(write_file)
+    arrays = [cal_out.quality_array, cal_out.total_quality_array]
+    if caltype == "delay":
+        arrays.append(cal_out.delay_array)
+    for arr in arrays:
+        assert not _is_memmapped(arr)
+    if caltype == "gain":
+        # the quality array doesn't keep the rest of the FITS data in memory
+        assert cal_out.quality_array.base is None
 
 
 @pytest.mark.filterwarnings("ignore:telescope_location, antenna_positions")

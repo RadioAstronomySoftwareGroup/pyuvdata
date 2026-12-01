@@ -209,9 +209,13 @@ def build_interp_flags(
 
     if tol_lim > 0.0:
         # Dividing through the NaNs when flagged is deliberate, so suppress warnings.
-        with np.errstate(invalid="ignore"):
+        with np.errstate(invalid="ignore", divide="ignore"):
             if is_gain_amp:
-                delta_12 = np.abs(cal_array[:, :, 1:, :] / cal_array[:, :, :-1, :]) - 1
+                # Normalize w/ log
+                delta_12 = np.log(
+                    np.abs(cal_array[:, :, 1:, :] / cal_array[:, :, :-1, :])
+                )
+                tol_lim = np.log(1.0 + tol_lim)
             elif is_gain_pha:
                 delta_12 = np.angle(cal_array[:, :, 1:, :] / cal_array[:, :, :-1, :])
             else:
@@ -957,26 +961,15 @@ def _interp_dispatcher(
     # Making this explicit here that the two items are linked
     ignore_flags = flag_nearest
 
-    build_flags = build_interp_flags(
-        old_cal,
-        old_flags,
-        old_times,
-        new_times,
-        tol_lim=flag_delta,
-        is_gain_amp=(mode == "amp"),
-        is_gain_pha=(mode == "phase"),
-        flag_adjacent=flag_nearest,
-        max_time_delta=max_time_delta,
-        allow_extrapolation=allow_extrapolation,
-    )
-
     orig_dtype = old_cal.dtype
+    flag_cal = old_cal
     if mode == "real":
         old_cal = old_cal.real
     elif mode == "imag":
         old_cal = old_cal.imag
     elif mode == "phase":
-        old_cal = np.unwrap(np.angle(old_cal))
+        # Unwrap along the time axis (axis 2)
+        old_cal = np.unwrap(np.angle(old_cal), axis=2)
         if pha_kind is not None:
             kind = pha_kind
         if pha_poly_order is not None:
@@ -997,6 +990,20 @@ def _interp_dispatcher(
             max_time_delta = amp_max_time_delta
     else:
         raise ValueError(f"Unrecognised mode '{mode}'.")
+
+    # Build flags now that defaults have been set
+    build_flags = build_interp_flags(
+        flag_cal,
+        old_flags,
+        old_times,
+        new_times,
+        tol_lim=flag_delta,
+        is_gain_amp=(mode == "amp"),
+        is_gain_pha=(mode == "phase"),
+        flag_adjacent=flag_nearest,
+        max_time_delta=max_time_delta,
+        allow_extrapolation=allow_extrapolation,
+    )
 
     new_flags = build_flags if new_flags is None else (new_flags | build_flags)
 
@@ -1219,6 +1226,16 @@ def time_interp_cal(
     # Get the time arrays properly set up
     old_times = np.asarray(old_times, dtype=float)
     new_times = np.asarray(new_times, dtype=float)
+
+    # The interpolation (and phase unwrapping) assume the solutions are in time order,
+    # so sort them if not, along w/ everything else that runs along the time axis.
+    if np.any(np.diff(old_times) < 0):
+        sort_idx = np.argsort(old_times, kind="stable")
+        old_times = old_times[sort_idx]
+        old_cal = old_cal[:, :, sort_idx]
+        old_flags = old_flags[:, :, sort_idx]
+        if old_var is not None and np.shape(old_var)[-1] == len(sort_idx):
+            old_var = np.asarray(old_var)[..., sort_idx]
 
     # Numba has no support for arrays that are not in the native byte order
     if not old_cal.dtype.isnative:
