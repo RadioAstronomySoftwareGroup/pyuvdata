@@ -3150,11 +3150,6 @@ class MirParser:
 
             setattr(self, "vis_data" if load_vis else "raw_data", data_dict)
 
-            # Only needed if the read did not fold the normalization into the unpacking
-            # pass, which it does for anything handed back as unpacked cross spectra.
-            if load_vis and apply_tsys and not self._tsys_applied:
-                self.apply_tsys()
-
         # We wrap the auto data here in a somewhat special way because of some issues
         # with the existing online code and how it writes out data. At some point
         # we will fix this, but for now, we triage the autos here. Note that if we
@@ -3240,8 +3235,10 @@ class MirParser:
             mask_update |= self.in_data.set_mask(where=where_list, and_where_args=False)
 
         # Now start by cascading the filters up -- from largest metadata tables to the
-        # smallest. First up, spec win -> baseline
-        mask_update |= self.bl_data._make_key_mask(self.sp_data)
+        # smallest. First up, spec win -> baseline (grab the sp-blhid values so that we
+        # can reuse them later).
+        sp_blhid = self.sp_data["blhid"]
+        mask_update |= self.bl_data._make_key_mask(self.sp_data, other_data=sp_blhid)
 
         # Now do baseline -> antennas. Special handling required because of the
         # lack of a unique index key for this table.
@@ -3301,7 +3298,9 @@ class MirParser:
         mask_update |= self.bl_data.set_mask(mask=mask)
 
         # Finally, do baseline -> spec win for the crosses...
-        mask_update |= self.sp_data._make_key_mask(self.bl_data, reverse=True)
+        mask_update |= self.sp_data._make_key_mask(
+            self.bl_data, reverse=True, this_data=sp_blhid
+        )
 
         # ...and the autos.
         if self._has_auto:
@@ -3360,6 +3359,7 @@ class MirParser:
             self._metadata_attrs[item].reset()
 
         self.unload_data()
+        self._update_filter()
 
     def save_mask(self, mask_name: str = None, overwrite=False):
         """
@@ -3717,11 +3717,96 @@ class MirParser:
         self.vis_data = self.raw_data = self.auto_data = None
         self._tsys_applied = False
 
+        # Mask any records that are missing their counterparts in the other files (as
+        # happens with a data set that is read while it is still being written), along
+        # with those belonging to any bad records.
         if flag_bad_records and make_metadata_compliant:
-            self.flag_bad_records()
+            self.flag_bad_records(update_filter=False)
+        self._update_filter()
 
         # If requested, now we load up the visibilities.
         self.load_data(load_cross=load_cross, load_raw=load_raw, load_auto=load_auto)
+
+    def update(self, *, flag_bad_records=True) -> bool:
+        """
+        Refresh the object, reading in records written since it was last read.
+
+        Note that this method is intended for reading in data while it is being
+        recorded, and only reads in the new records since the last update. It is also
+        only supported for cross-correlation data with MIR file version 4 or later.
+
+        Parameters
+        ----------
+        flag_bad_records : bool
+            If set to True, run `flag_bad_records` once the records are read. Default
+            is True.
+
+        Returns
+        -------
+        updated : bool
+            True if new records were read in, otherwise False.
+
+        Raises
+        ------
+        ValueError
+            If the object has auto-correlation data, was combined from more than one
+            data set, or was read from a file version prior to v4.
+        """
+        if self._has_auto or not self._has_cross or (len(self._file_dict) != 1):
+            raise ValueError(
+                "update only supports cross-correlation data from a single data set."
+            )
+        if int(self.codes_data["filever"][0]) < 4:
+            raise ValueError("update only supports MIR file versions 4 and later.")
+
+        # Read whatever whole records have been added to each file, in the reverse of
+        # the order that the online system writes them.
+        tail_dict = {}
+        for name in ["eng_data", "we_data", "sp_data", "bl_data", "in_data"]:
+            attr = self._metadata_attrs[name]
+            tail_dict[name] = type(attr)()
+            tail_dict[name].read(self.filepath, start=attr._size)
+
+        if not any(tail._size for tail in tail_dict.values()):
+            return False
+
+        # Clear out whatever has been done to the object, as is done with reset.
+        for attr in self._metadata_attrs.values():
+            attr.reset()
+
+        # Drop any data, clear out the recpos dict for the cross data
+        self.unload_data()
+        self.sp_data._recpos_dict = None
+
+        # In-situ addition of the new records to the metadata attributes.
+        for name, tail in tail_dict.items():
+            self._metadata_attrs[name].__iadd__(tail, fast_concat=True)
+
+        # Codes are only ever appended to, but the file is small enough to just reread.
+        self.codes_data.read(self.filepath)
+
+        # _Now_ we rebuild the recpos dict for the spectral data.
+        cross_dict = self._file_dict[self.filepath]["cross"]
+        cross_dict["int_dict"], self.sp_data._recpos_dict = (
+            self.sp_data._generate_recpos_dict(
+                data_dtype=cross_dict["read_data_fmt"],
+                data_nvals=2,
+                pad_nvals=NEW_VIS_PAD,
+                scale_data=True,
+                hdr_fmt=cross_dict["read_hdr_fmt"],
+            )
+        )
+
+        # Mask any records that are missing their counterparts in the other files,
+        # along with those belonging to any bad records.
+        if flag_bad_records:
+            self.flag_bad_records(update_filter=False)
+        self._update_filter()
+        # Match the spectral records up with the solutions.
+        if self._has_compass_soln:
+            self._set_compass_cal()
+
+        return True
 
     def write(
         self,
@@ -4252,7 +4337,9 @@ class MirParser:
                     bad_attr.append(item)
                     if not force:
                         continue
-                update_dict.update(other_attr._generate_new_header_keys(this_attr))
+                # Antenna numbers are physical, so they are never renumbered.
+                if item != "antpos_data":
+                    update_dict.update(other_attr._generate_new_header_keys(this_attr))
 
             if "antpos_data" in bad_attr:
                 bad_attr.remove("antpos_data")
@@ -6253,39 +6340,97 @@ class MirParser:
                 "records flagged due to Subaru shadowing."
             )
 
-    def flag_time_order(self, time_limit=1e-6):
-        """Flag data that is not time-ordereed."""
+    def flag_time_order(self, time_limit=1e-6, *, update_filter=True) -> bool:
+        """
+        Flag data that is not time-ordered.
+
+        Parameters
+        ----------
+        time_limit : float
+            Minimum step in time between one integration and the next, in days.
+            Differences smaller then this result in those integrations being flagged.
+            Default is 1e-6.
+        update_filter : bool
+            If set to True, update the masks to drop records that are completely flagged
+            If set to False, flags are not propagated (note that this may cause
+            inconsistencies in the data active in the object).  Default is True.
+
+        Returns
+        -------
+        flagged : bool
+            True if any records were flagged, otherwise False.
+        """
         bad_inhid = self.in_data["inhid"][1:][np.diff(self.in_data["mjd"]) < time_limit]
-        if len(bad_inhid) != 0:
-            bad_sphid = self.sp_data.get_header_keys(where=("inhid", "eq", bad_inhid))
-            # Bitwise OR the 20th bit (misc antenna bit) for bad inhid records
-            new_flags = self.sp_data.get_value("flags", header_key=bad_sphid) | 1048576
-            self.sp_data.set_value("flags", new_flags, header_key=bad_sphid)
-            warnings.warn(
-                f"{len(bad_sphid)} of {len(self.sp_data)} spectral "
-                "records flagged due to time ordering of data."
-            )
-            self.in_data._mask[self.in_data._index_query(header_key=bad_inhid)] = False
-            self._update_filter(update_data=False)
+        if len(bad_inhid) == 0:
+            return False
 
-    def flag_uvw_coords(self, bl_limit=1e-3):
-        """Flag data with bad uvw-coordinates."""
-        mask = (np.vstack(self.bl_data[["u", "v", "v"]]) ** 2).sum(axis=0) < bl_limit**2
+        bad_sphid = self.sp_data.get_header_keys(where=("inhid", "eq", bad_inhid))
+        # Bitwise OR the 20th bit (misc antenna bit) for bad inhid records
+        new_flags = self.sp_data.get_value("flags", header_key=bad_sphid) | 1048576
+        self.sp_data.set_value("flags", new_flags, header_key=bad_sphid)
+        warnings.warn(
+            f"{len(bad_sphid)} of {len(self.sp_data)} spectral "
+            "records flagged due to time ordering of data."
+        )
+        self.in_data._mask[self.in_data._index_query(header_key=bad_inhid)] = False
+        if update_filter:
+            self._update_filter(update_data=False)
+        return True
+
+    def flag_uvw_coords(self, bl_limit=1e-3, *, update_filter=True) -> bool:
+        """
+        Flag data with bad uvw-coordinates.
+
+        Parameters
+        ----------
+        bl_limit : float
+            Minimum baseline length, in meters, smaller than which baselines are
+            flagged. Default is 1e-3.
+        update_filter : bool
+            If set to True, update the masks to drop records that are completely flagged
+            If set to False, flags are not propagated (note that this may cause
+            inconsistencies in the data active in the object).  Default is True.
+
+        Returns
+        -------
+        flagged : bool
+            True if any records were flagged, otherwise False.
+        """
+        mask = (np.vstack(self.bl_data[["u", "v", "w"]]) ** 2).sum(axis=0) < bl_limit**2
+        # Pass over integrations that are masked, since the masks of the baselines
+        # that belong to them may not have been updated to match.
+        mask &= np.isin(self.bl_data["inhid"], self.in_data["inhid"])
         bad_blhid = self.bl_data["blhid"][mask]
-        if len(bad_blhid) != 0:
-            bad_sphid = self.sp_data.get_header_keys(where=("blhid", "eq", bad_blhid))
-            # Bitwise OR the 20th bit (misc antenna bit) for bad baseline records
-            new_flags = self.sp_data.get_value("flags", header_key=bad_sphid) | 1048576
-            self.sp_data.set_value("flags", new_flags, header_key=bad_sphid)
-            warnings.warn(
-                f"{len(bad_sphid)} of {len(self.sp_data)} spectral "
-                "records flagged due to baseline length."
-            )
-            self.bl_data._mask[self.bl_data._index_query(header_key=bad_blhid)] = False
-            self._update_filter(update_data=False)
+        if len(bad_blhid) == 0:
+            return False
 
-    def flag_bad_records(self):
-        """Flag bad records in the data set."""
+        bad_sphid = self.sp_data.get_header_keys(where=("blhid", "eq", bad_blhid))
+        # Bitwise OR the 20th bit (misc antenna bit) for bad baseline records
+        new_flags = self.sp_data.get_value("flags", header_key=bad_sphid) | 1048576
+        self.sp_data.set_value("flags", new_flags, header_key=bad_sphid)
+        warnings.warn(
+            f"{len(bad_sphid)} of {len(self.sp_data)} spectral "
+            "records flagged due to baseline length."
+        )
+        self.bl_data._mask[self.bl_data._index_query(header_key=bad_blhid)] = False
+        if update_filter:
+            self._update_filter(update_data=False)
+        return True
+
+    def flag_bad_records(self, *, update_filter=True):
+        """
+        Flag bad records in the data set.
+
+        Parameters
+        ----------
+        update_filter : bool
+            If set to True, update the masks of the rest of the metadata to match once
+            records are flagged. Setting this to False leaves that to the caller.
+            Default is True.
+        """
+        # Dont need to check for flags here - we already have a bit to use.
         self.flag_shadowed_antennas()
-        self.flag_time_order()
-        self.flag_uvw_coords()
+        flagged = self.flag_time_order(update_filter=False)
+        flagged |= self.flag_uvw_coords(update_filter=False)
+        if flagged and update_filter:
+            self._update_filter(update_data=False)

@@ -511,6 +511,43 @@ ac_dtype = np.dtype(
 antpos_dtype = np.dtype([("antenna", np.int16), ("xyz_pos", np.float64, 3)])
 
 
+def _copy_recarray(data, *, extra=0) -> np.ndarray:
+    """
+    Make a copy of an array of records.
+
+    Note that this is an internal helper function, not intended for general users.
+    Numpy copies a structured array one field at a time, which is slow for arrays
+    with as many fields as the MIR metadata have (by a factor of several). This
+    convenience function copies the records as bytes instead, with the same result.
+
+    Parameters
+    ----------
+    data : ndarray
+        Array to make a copy of.
+    extra : int
+        Number of records worth of space to add to the end of the copy, the contents
+        of which are not initialized. Default is 0.
+
+    Returns
+    -------
+    copy_data : ndarray
+        Copy of `data`, of the same dtype, with `extra` more records at the end.
+    """
+    copy_data = np.empty(data.size + extra, dtype=data.dtype)
+    if (
+        data.flags.c_contiguous
+        and data.ndim == 1
+        and data.dtype.itemsize > 0
+        and not data.dtype.hasobject
+    ):
+        copy_data.view(np.uint8)[: data.nbytes] = data.view(np.uint8)
+    else:
+        # The bytes of the array are not all in the one block (or are not ours to
+        # copy as such), so fall back on the field-by-field copy.
+        copy_data[: data.size] = data
+    return copy_data
+
+
 class MirMetaError(Exception):
     """
     Class for particular errors within MirMetaData objects.
@@ -793,7 +830,14 @@ class MirMetaData:
         )
 
     def __add__(
-        self, other, *, inplace=False, merge=None, overwrite=None, discard_flagged=False
+        self,
+        other,
+        *,
+        inplace=False,
+        merge=None,
+        overwrite=None,
+        discard_flagged=False,
+        fast_concat=False,
     ) -> MirMetaData:
         """
         Combine two MirMetaData objects.
@@ -830,6 +874,12 @@ class MirMetaData:
             If set to True, exclude from metadata where the internal mask has been set
             to False. Default is False. Note that this cannot be used if setting
             `merge=True`.
+        fast_concat : bool
+            If set to True, the header keys of `other` are taken to be distinct from
+            those of this object without checking, and its records are appended as they
+            are (with `merge`, `overwrite` and `discard_flagged` ignored). This keeps
+            the cost down when adding a small number of records to a large object.
+            Default is False.
 
         Returns
         -------
@@ -855,15 +905,33 @@ class MirMetaData:
         new_obj = self if inplace else self.copy()
 
         if self._data is None:
-            new_obj._data = other._data.copy()
+            new_obj._data = _copy_recarray(other._data)
             new_obj._mask = other._mask.copy()
             if other._recpos_dict is not None:
                 new_obj._recpos_dict = copy.deepcopy(other._recpos_dict)
         else:
-            idx1, idx2, mask1, mask2 = self._add_check(
-                other, merge=merge, overwrite=overwrite, discard_flagged=discard_flagged
-            )
-            new_obj._data = np.concatenate((new_obj._data[idx1], other._data[idx2]))
+            if fast_concat:
+                idx1 = idx2 = slice(None)
+                mask1, mask2 = self._mask, other._mask
+                # Make room for the new records at the end of the array, in place if
+                # possible (which it is unless something else holds a reference to
+                # the array), since that saves having to copy what is already there.
+                old_size = new_obj._data.size
+                try:
+                    new_obj._data.resize(old_size + other._data.size)
+                except ValueError:
+                    new_obj._data = _copy_recarray(
+                        new_obj._data, extra=other._data.size
+                    )
+                new_obj._data[old_size:] = other._data
+            else:
+                idx1, idx2, mask1, mask2 = self._add_check(
+                    other,
+                    merge=merge,
+                    overwrite=overwrite,
+                    discard_flagged=discard_flagged,
+                )
+                new_obj._data = np.concatenate((self._data[idx1], other._data[idx2]))
             new_obj._mask = np.concatenate((mask1, mask2))
             if not (self._recpos_dict is None or other._recpos_dict is None):
                 new_recpos_dict = {}
@@ -884,7 +952,13 @@ class MirMetaData:
         return new_obj
 
     def __iadd__(
-        self, other, *, merge=None, overwrite=None, discard_flagged=False
+        self,
+        other,
+        *,
+        merge=None,
+        overwrite=None,
+        discard_flagged=False,
+        fast_concat=False,
     ) -> MirMetaData:
         """
         In-place addition of two MirMetaData objects.
@@ -911,6 +985,12 @@ class MirMetaData:
             If set to True, exclude from metadata where the internal mask has been set
             to False. Default is False. Note that this cannot be used if setting
             `merge=True`.
+        fast_concat : bool
+            If set to True, the header keys of `other` are taken to be distinct from
+            those of this object without checking, and its records are appended as they
+            are (with `merge`, `overwrite` and `discard_flagged` ignored). This keeps
+            the cost down when adding a small number of records to a large object.
+            Default is False.
 
         Returns
         -------
@@ -923,6 +1003,7 @@ class MirMetaData:
             merge=merge,
             overwrite=overwrite,
             discard_flagged=discard_flagged,
+            fast_concat=fast_concat,
         )
 
     def copy(self, skip_data=False) -> MirMetaData:
@@ -957,6 +1038,8 @@ class MirMetaData:
 
             if attr in deepcopy_list:
                 copy_attr = copy.deepcopy(getattr(self, attr))
+            elif attr == "_data" and self._data is not None:
+                copy_attr = _copy_recarray(self._data)
             else:
                 try:
                     copy_attr = getattr(self, attr).copy()
@@ -1315,8 +1398,10 @@ class MirMetaData:
         ValueError
             If field_name is not a list, set, tuple, or str.
         """
+        # Note that a boolean mask is used here over index positions, since it is the
+        # faster of the two for pulling values out of large arrays of records.
         idx_arr = self._index_query(
-            use_mask, where, and_where_args, header_key, index, as_index=True
+            use_mask, where, and_where_args, header_key, index, as_index=False
         )
 
         if isinstance(field_name, list | set | tuple):
@@ -2449,7 +2534,7 @@ class MirMetaData:
 
         return filepath
 
-    def read(self, filepath=None):
+    def read(self, filepath=None, *, start=0):
         """
         Read in data for a MirMetaData object from disk.
 
@@ -2457,10 +2542,12 @@ class MirMetaData:
         ----------
         filepath : str or Path
             Path of the folder containing the metadata in question.
+        start : int
+            Number of records at the start of the file to skip over. Default is 0.
         """
+        dtype = self.dtype if self._binary_dtype is None else self._binary_dtype
         self._data = np.fromfile(
-            self._gen_filepath(filepath),
-            dtype=self.dtype if self._binary_dtype is None else self._binary_dtype,
+            self._gen_filepath(filepath), dtype=dtype, offset=start * dtype.itemsize
         )
 
         if self._binary_dtype is not None:
@@ -2473,15 +2560,19 @@ class MirMetaData:
 
             # We only need to do this check for string-like fields.
             check_fields = [
-                idx
-                for idx in range(len(codes_dtype))
-                if np.issubdtype(codes_dtype[idx], np.str_)
+                name
+                for name in codes_dtype.names
+                if np.issubdtype(codes_dtype[name], np.str_)
             ]
-            for idx in range(len(self._data)):
-                for jdx in check_fields:
-                    marker = self._data[idx][jdx].find(b"\x00")
-                    if marker >= 0:
-                        self._data[idx][jdx] = self._data[idx][jdx][:marker]
+            for name in check_fields:
+                if self._data.size == 0:
+                    break
+                # Look at the strings as arrays of bytes, one row per record, and zero
+                # out everything from the first null onwards.
+                str_arr = np.ascontiguousarray(self._data[name])
+                byte_arr = str_arr.view(np.uint8).reshape(str_arr.size, -1)
+                byte_arr[np.logical_or.accumulate(byte_arr == 0, axis=1)] = 0
+                self._data[name] = str_arr
             self._data = self._data.astype(self.dtype)
 
         self._mask = np.ones(self._size, dtype=bool)
@@ -2767,10 +2858,6 @@ class MirMetaData:
         )
         int_dict = {}
 
-        # Group together the spectral records by inhid to begin the process of
-        # building out sp_dict.
-        inhid_groups = self.group_by("inhid", use_mask=use_mask, return_index=True)
-
         # Divide by val_size here since we're going from bytes to number of vals
         if reindex:
             dataoff_arr = self._recalc_dataoff(
@@ -2783,7 +2870,8 @@ class MirMetaData:
         else:
             dataoff_arr = self.get_value("dataoff", use_mask=use_mask)
 
-        dataoff_arr //= val_size
+        # Note that this is not done in place, since this can be a view of the data.
+        dataoff_arr = dataoff_arr // val_size
         start_idx = dataoff_arr + pad_nvals
         end_idx = start_idx + (rec_size_arr // val_size)
 
@@ -2795,12 +2883,29 @@ class MirMetaData:
             "chan_frac": np.zeros(len(start_idx), dtype=float),
         }
 
+        # Group together the spectral records by inhid, and find where the last of the
+        # values end for each. Records are nearly always in order of inhid already, in
+        # which case each group is a contiguous block of records that can be handled
+        # all at once, otherwise the records for each have to be sought out.
+        inhid_arr = self.get_value("inhid", use_mask=use_mask)
+        if len(inhid_arr) == 0:
+            inhid_list = max_idx = []
+        elif np.all(inhid_arr[1:] >= inhid_arr[:-1]):
+            group_start = np.concatenate(
+                ([0], np.nonzero(inhid_arr[1:] != inhid_arr[:-1])[0] + 1)
+            )
+            inhid_list = list(inhid_arr[group_start])
+            max_idx = np.maximum.reduceat(end_idx, group_start)
+        else:
+            inhid_groups = self.group_by("inhid", use_mask=use_mask, return_index=True)
+            inhid_list = list(inhid_groups)
+            max_idx = [end_idx[rec_idx].max() for rec_idx in inhid_groups.values()]
+
         # Begin putting together dicts now.
         record_start = 0
-        for inhid, rec_idx in inhid_groups.items():
-            # Extract out the relevant spectral record group.
-            # Record size for int_dict is recorded in bytes, hence the * chan_size here
-            record_size = int(end_idx[rec_idx].max() * val_size)
+        for inhid, last_idx in zip(inhid_list, max_idx, strict=True):
+            # Record size for int_dict is recorded in bytes, hence the * val_size here
+            record_size = int(last_idx * val_size)
 
             # There's no way these should ever happen unless the metadata are bad,
             # just check and make sure this isn't the case.
@@ -2828,6 +2933,8 @@ class MirMetaData:
         check_field=None,
         set_mask=True,
         use_cipher=True,
+        this_data=None,
+        other_data=None,
     ) -> np.ndarray[bool]:
         """
         Generate a key mask by field-matching between MirMetaData objects.
@@ -2864,6 +2971,15 @@ class MirMetaData:
             the information of the two fields via bit-shifting and addition, which can
             significantly speed up the operation of the matching. Default is True if
             not supplying an str-type for `check_field`.
+        this_data : ndarray
+            Values from this object to match on, if already in hand. These are the
+            values that would otherwise be read out of this object (either the header
+            keys or, if `reverse=True`, those of `check_field`), and supplying them
+            saves doing so again, which is costly for large objects. Only for use with
+            a single field.
+        other_data : ndarray
+            Values from `other` to match against, if already in hand, as with
+            `this_data`.
 
         Returns
         -------
@@ -2880,18 +2996,20 @@ class MirMetaData:
         use_cipher = use_cipher and not isinstance(check_field, str)
 
         # Get header keys for this if normal, otherwise get corresponding field
-        this_data = self.get_value(
-            check_field if reverse else self._identifier,
-            use_mask=use_mask,
-            return_tuples=(not (use_cipher or isinstance(check_field, str))),
-        )
+        if this_data is None:
+            this_data = self.get_value(
+                check_field if reverse else self._identifier,
+                use_mask=use_mask,
+                return_tuples=(not (use_cipher or isinstance(check_field, str))),
+            )
 
         # Get header keys for other if reverse, otherwise get corresponding field
-        other_data = other.get_value(
-            other._identifier if reverse else check_field,
-            use_mask=use_mask,
-            return_tuples=(not (use_cipher or isinstance(check_field, str))),
-        )
+        if other_data is None:
+            other_data = other.get_value(
+                other._identifier if reverse else check_field,
+                use_mask=use_mask,
+                return_tuples=(not (use_cipher or isinstance(check_field, str))),
+            )
 
         # If using a cipher, we want to combine two fields together via bitshift
         # and addition. Note that this is really only used for eng_data, since it's
@@ -2910,10 +3028,20 @@ class MirMetaData:
                     other_data[idx] = other_data[idx].view(
                         "u" + other_data[idx].dtype.name
                     )
-            # Cast the first field to int64, bitshift up by 32 bits, then add with
-            # the other data field to produce a unique (compact) key to search on.
-            this_data = (this_data[0].astype("u8") << 32) + this_data[1]
-            other_data = (other_data[0].astype("u8") << 32) + other_data[1]
+            # Cast the first field to int64, scale it up past the largest value of
+            # the second field, then add the two to produce a unique key to search on.
+            # Scaling by no more than is needed keeps the keys compact, which allows
+            # for the faster of the lookups below (otherwise shift up by 32 bits).
+            scale = 1 + max(
+                int(this_data[1].max(initial=0)), int(other_data[1].max(initial=0))
+            )
+            top_val = 1 + max(
+                int(this_data[0].max(initial=0)), int(other_data[0].max(initial=0))
+            )
+            if top_val * scale >= np.iinfo(np.uint64).max:  # pragma: no cover
+                scale = 2**32
+            this_data = (this_data[0].astype("u8") * np.uint64(scale)) + this_data[1]
+            other_data = (other_data[0].astype("u8") * np.uint64(scale)) + other_data[1]
 
         # We have two different methods to use here, the former being faster since
         # numpy's isin is pretty fast. Note that use of unique here is to cut down
@@ -2921,8 +3049,23 @@ class MirMetaData:
         # only useful for reverse searches, since otherwise other_data contains all
         # unique header keys.
         if isinstance(check_field, str) or use_cipher:
-            other_data = other_data if reverse else np.unique(other_data)
-            mask = np.isin(this_data, other_data, assume_unique=not reverse)
+            # The use_table check here checks the density of the keys to determine if
+            # using a table-based lookup will be efficient. If the key span is small
+            # relative to the total number of keys, the table method is preferred.
+            use_table = (
+                (this_data.size > 0 and other_data.size > 0)
+                and np.issubdtype(this_data.dtype, np.integer)
+                and np.issubdtype(other_data.dtype, np.integer)
+            )
+            # Check this here to avoid calling max/min if not needed.
+            if use_table:
+                key_span = int(other_data.max()) - int(other_data.min())
+                use_table = key_span <= 6 * (this_data.size + other_data.size)
+            if use_table:
+                mask = np.isin(this_data, other_data, kind="table")
+            else:
+                other_data = other_data if reverse else np.unique(other_data)
+                mask = np.isin(this_data, other_data, assume_unique=not reverse)
         else:
             other_data = other_data if reverse else set(other_data)
             mask = np.array([item in other_data for item in this_data])

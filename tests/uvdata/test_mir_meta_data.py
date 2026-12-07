@@ -30,6 +30,7 @@ from pyuvdata.uvdata.mir_meta_data import (
     MirMetaError,
     MirSpData,
     MirWeData,
+    _copy_recarray,
 )
 
 
@@ -895,6 +896,80 @@ def test_mir_meta_add_concat(mir_bl_data, method):
     assert np.all(result._mask[4:])
 
 
+@pytest.mark.parametrize("method", ["__add__", "__iadd__"])
+def test_mir_meta_add_fast_concat(mir_bl_data, method, monkeypatch):
+    """Verify that records are appended as they are, without checking the keys."""
+    mir_bl_data._recpos_dict = {"start_idx": np.arange(4)}
+    mir_bl_copy = mir_bl_data.copy()
+    mir_bl_copy._data["blhid"] += 4
+    mir_bl_copy._recpos_dict["start_idx"] += 4
+    mir_bl_copy._set_header_key_index_dict()
+    orig_u = np.tile(mir_bl_data["u"], 2)
+    orig_v = np.tile(mir_bl_data["v"], 2)
+
+    # Change a different field in each object, the values of which should carry over.
+    mir_bl_data["u"] = [11, 12, 13, 14]
+    mir_bl_copy["v"] = [15, 16, 17, 18]
+    mir_bl_data._mask[:] = [True, False, True, False]
+    mir_bl_copy._mask[:] = [False, False, True, True]
+    exp_mask = [True, False, True, False, False, False, True, True]
+
+    # The header keys are not to be looked at, which is where the cost is.
+    def no_check(*args, **kwargs):
+        raise AssertionError("_add_check should not be called.")
+
+    monkeypatch.setattr(MirBlData, "_add_check", no_check)
+
+    result = getattr(mir_bl_data, method)(mir_bl_copy, fast_concat=True)
+    assert (mir_bl_data is result) == (method == "__iadd__")
+
+    assert np.array_equal(result._data["blhid"], np.arange(1, 9))
+    assert np.array_equal(result._mask, exp_mask)
+    assert np.array_equal(result._recpos_dict["start_idx"], np.arange(8))
+    assert np.array_equal(result._data["u"], [11, 12, 13, 14, *orig_u[4:]])
+    assert np.array_equal(result._data["v"], [*orig_v[:4], 15, 16, 17, 18])
+
+    # As with any other addition, the stored values are dropped.
+    assert result._stored_values == {}
+
+
+@pytest.mark.parametrize("contiguous", [True, False])
+@pytest.mark.parametrize("extra", [0, 3])
+def test_mir_meta_copy_recarray(mir_bl_data, contiguous, extra):
+    """Verify that records are copied faithfully, contiguous or otherwise."""
+    data = mir_bl_data._data if contiguous else mir_bl_data._data[::2]
+    assert data.flags.c_contiguous == contiguous
+
+    copy_data = _copy_recarray(data, extra=extra)
+    assert copy_data.dtype == data.dtype
+    assert copy_data.size == (data.size + extra)
+    assert np.array_equal(copy_data[: data.size], data)
+    assert not np.shares_memory(copy_data, data)
+
+
+@pytest.mark.parametrize("method", ["__add__", "__iadd__"])
+@pytest.mark.parametrize("hold_ref", [True, False])
+def test_mir_meta_add_fast_concat_resize(mir_bl_data, method, hold_ref):
+    """Verify that records are appended whether or not the array can be resized."""
+    mir_bl_copy = mir_bl_data.copy()
+    mir_bl_copy._data["blhid"] += 4
+    mir_bl_copy._set_header_key_index_dict()
+    exp_data = np.concatenate((mir_bl_data._data, mir_bl_copy._data))
+    orig_id = id(mir_bl_data._data)
+    # Holding a view of the array is enough to keep it from being resized.
+    ref = mir_bl_data._data[:] if hold_ref else None
+
+    result = getattr(mir_bl_data, method)(mir_bl_copy, fast_concat=True)
+    assert np.array_equal(result._data, exp_data)
+    # The array is only made larger in place if adding in place, with nothing else
+    # holding on to it.
+    assert (id(result._data) == orig_id) == ((method == "__iadd__") and not hold_ref)
+    if hold_ref:
+        assert np.array_equal(ref, exp_data[:4])
+    if method == "__add__":
+        assert np.array_equal(mir_bl_data._data, exp_data[:4])
+
+
 def test_mir_sp_recalc_dataoff(mir_sp_data: MirSpData):
     dataoff_arr = mir_sp_data["dataoff"].copy()
 
@@ -982,6 +1057,121 @@ def test_mir_meta_generate_recpos_dict(
     np.testing.assert_array_equal(recpos_dict["start_idx"], dataoff_arr)
     np.testing.assert_array_equal(recpos_dict["end_idx"], dataoff_arr + rec_size_arr)
     assert np.all(recpos_dict["chan_avg"] == 1)
+
+
+@pytest.mark.parametrize("order", ["grouped", "mixed", "empty"])
+def test_mir_meta_generate_recpos_dict_multi_int(mir_sp_data: MirSpData, order):
+    """Verify the indexing with several integrations, in order or otherwise."""
+    kwargs = {
+        "data_dtype": NEW_VIS_DTYPE,
+        "data_nvals": 2,
+        "pad_nvals": NEW_VIS_PAD,
+        "scale_data": True,
+    }
+    if order == "empty":
+        mir_sp_data._mask[:] = False
+        int_dict, recpos_dict = mir_sp_data._generate_recpos_dict(**kwargs)
+        assert int_dict == {}
+        assert all(len(item) == 0 for item in recpos_dict.values())
+        return
+
+    # Records are either found one integration after the other, or interleaved.
+    idx_arr = np.arange(mir_sp_data._size)
+    inhid_arr = 1 + ((idx_arr % 2) if order == "mixed" else (idx_arr >= 10))
+    mir_sp_data._data["inhid"] = inhid_arr
+    dataoff_arr = mir_sp_data._data["dataoff"].copy()
+
+    # Do this twice over, to check that nothing is changed along the way.
+    for _ in range(2):
+        int_dict, recpos_dict = mir_sp_data._generate_recpos_dict(
+            use_mask=False, **kwargs
+        )
+        assert np.array_equal(mir_sp_data._data["dataoff"], dataoff_arr)
+
+        # Each integration has an 8-byte header, with 2-byte values following.
+        exp_dict = {}
+        record_start = 0
+        for inhid in [1, 2]:
+            record_size = int(recpos_dict["end_idx"][inhid_arr == inhid].max() * 2)
+            exp_dict[inhid] = {
+                "inhid": inhid,
+                "record_size": record_size,
+                "record_start": record_start,
+            }
+            record_start += record_size + 8
+        assert int_dict == exp_dict
+
+
+def test_mir_meta_read_start(mir_codes_data, mir_bl_data):
+    """Verify that records at the start of a file can be skipped over."""
+    filepath = fetch_data("sma_mir")
+    for full_data, start in [
+        (mir_codes_data, 10),
+        (mir_codes_data, mir_codes_data._size),
+        (mir_bl_data, 1),
+        (mir_bl_data, mir_bl_data._size),
+    ]:
+        tail_data = type(full_data)()
+        tail_data.read(filepath, start=start)
+        assert tail_data._size == (full_data._size - start)
+        assert np.array_equal(tail_data._data, full_data._data[start:])
+        assert np.all(tail_data._mask)
+
+
+def test_mir_codes_generate_new_header_keys_time_index(mir_codes_data):
+    """Verify that time-indexed codes are always given new index values."""
+    mir_codes_copy = mir_codes_data.copy()
+    mir_codes_copy.set_value("code", "00:00:00.0", where=("v_name", "eq", "ra"))
+    update_dict = mir_codes_data._generate_new_header_keys(mir_codes_copy)
+    ra_icode = mir_codes_data.get_value("icode", where=("v_name", "eq", "ra"))
+    print(update_dict)
+    assert "ira" in update_dict
+    assert sorted(update_dict["ira"]) == sorted(ra_icode)
+
+
+def test_mir_meta_add_empty_recpos(mir_sp_data):
+    """Verify that the record positions are carried over to an empty object."""
+    mir_sp_data._recpos_dict = {"start_idx": np.arange(mir_sp_data._size)}
+    result = MirSpData() + mir_sp_data
+    assert result == mir_sp_data
+    assert result._recpos_dict["start_idx"] is not mir_sp_data._recpos_dict["start_idx"]
+
+
+def test_mir_meta_header_key_lookup(mir_bl_data):
+    """Verify single header keys are found (or not), whether ordered or otherwise."""
+    assert mir_bl_data._index_query(header_key=3) == 2
+    for bad_key in [7, 2**40]:
+        with pytest.raises(KeyError, match="Header key not found"):
+            mir_bl_data._index_query(header_key=bad_key)
+
+    # Now put the keys out of order, which has to fall back on the index dict.
+    mir_bl_data._data["blhid"] = [4, 3, 2, 1]
+    mir_bl_data._set_header_key_index_dict()
+    assert mir_bl_data._index_query(header_key=3) == 1
+    with pytest.raises(KeyError):
+        mir_bl_data._index_query(header_key=7)
+
+
+def test_mir_meta_search_header_keys(mir_bl_data):
+    """Verify that searching for header keys catches those that are missing."""
+    mir_bl_data._data["blhid"] = [1, 2, 4, 8]
+    mir_bl_data._set_header_key_index_dict()
+    assert np.array_equal(
+        mir_bl_data._search_header_keys(np.array([8, 1, 4])), [3, 0, 2]
+    )
+    for lookup in [[0, 2], [2, 9]]:
+        with pytest.raises(KeyError, match="out of range for this object"):
+            mir_bl_data._search_header_keys(np.array(lookup))
+    with pytest.raises(KeyError, match=r"Header key\(s\) not found: \[3, 5\]"):
+        mir_bl_data._search_header_keys(np.array([2, 3, 5]))
+
+
+def test_mir_meta_group_by_assume_unique(mir_bl_data):
+    """Verify grouping where each group is known to have but the one member."""
+    assert mir_bl_data.group_by("blhid", assume_unique=True) == {1: 1, 2: 2, 3: 3, 4: 4}
+    assert mir_bl_data.group_by(
+        ["blhid", "inhid"], assume_unique=True, return_index=True
+    ) == {(1, 1): 0, (2, 1): 1, (3, 1): 2, (4, 1): 3}
 
 
 def test_mir_codes_get_code_names(mir_codes_data):

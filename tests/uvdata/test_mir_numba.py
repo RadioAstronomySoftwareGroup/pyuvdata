@@ -148,7 +148,7 @@ def test_unpack_scaled_ragged():
     assert np.array_equal(numba_weights, ref_weights)
 
 
-def test_copy_records_autos():
+def test_copy_recarray_autos():
     nvals_arr = np.full(NREC, NCHAN, dtype=np.int64)
     sidx = (np.arange(NREC) * NCHAN).astype(np.int64)
     packdata = np.random.standard_normal(NREC * NCHAN).astype(np.float32)
@@ -160,7 +160,7 @@ def test_copy_records_autos():
     assert np.array_equal(data, packdata, equal_nan=True)
 
 
-def test_copy_records_raw():
+def test_copy_recarray_raw():
     nvals_arr = np.array([13, 129, 129, 13], dtype=np.int64)
     sidx = np.concatenate(([0], np.cumsum(nvals_arr)[:-1])).astype(np.int64)
     out_off = sidx.copy()
@@ -174,7 +174,7 @@ def test_copy_records_raw():
     assert out[0] != packdata[0]
 
 
-def test_copy_records_subset():
+def test_copy_recarray_subset():
     packdata = np.arange(100, dtype=np.int16)
     sidx = np.array([10, 50], dtype=np.int64)
     nvals_arr = np.array([5, 5], dtype=np.int64)
