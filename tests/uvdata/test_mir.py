@@ -10,9 +10,12 @@ manipulate into a UVData object.
 """
 
 import os
+import shutil
 
 import numpy as np
 import pytest
+from astropy import constants as const
+from astropy.coordinates import SkyCoord
 
 from pyuvdata import UVData, utils
 from pyuvdata.datasets import fetch_data
@@ -22,7 +25,7 @@ from pyuvdata.uvdata.mir import (
     calc_delta_uvw_from_offset_illum,
     generate_sma_antpos_dict,
 )
-from pyuvdata.uvdata.mir_parser import MirParser
+from pyuvdata.uvdata.mir_parser import MirPackdataError, MirParser
 
 
 @pytest.fixture(scope="session")
@@ -904,62 +907,45 @@ def test_spw_consistency_warning(mir_data):
 SMA_LAT = np.deg2rad(19.8242)
 
 
-def _illum_offsets(*, ant_1_array, ant_2_array, ha, dec, illum_dict, frame_pa=None):
-    """Convenience wrapper: app_ra = 0 so that lst = hour angle."""
-    n_blts = len(ant_1_array)
+def _illum_offsets(ha, dec, illum, *, ants=(1, 2), frame_pa=None):
+    """
+    Get the offset for one baseline, at app_ra = 0 so that lst = hour angle.
+
+    Entries of `illum` that are not already a dict are taken as (x0, y0, x1, y1).
+    """
+    keys = ["x0", "y0", "x1", "y1"]
     return calc_delta_uvw_from_offset_illum(
-        illum_dict=illum_dict,
-        ant_1_array=np.asarray(ant_1_array),
-        ant_2_array=np.asarray(ant_2_array),
-        app_ra=np.zeros(n_blts),
-        app_dec=np.full(n_blts, dec),
-        frame_pa=frame_pa,
-        lst_array=np.full(n_blts, ha),
+        illum_dict={
+            ant: val if isinstance(val, dict) else dict(zip(keys, val, strict=True))
+            for ant, val in illum.items()
+        },
+        ant_1_array=np.array(ants[:1]),
+        ant_2_array=np.array(ants[1:]),
+        app_ra=np.zeros(1),
+        app_dec=np.full(1, dec),
+        frame_pa=None if frame_pa is None else np.array([frame_pa]),
+        lst_array=np.full(1, ha),
         telescope_lat=SMA_LAT,
     )
 
 
-def test_illum_offset_transit_geometry():
+@pytest.mark.parametrize(
+    "del_dec,illum,exp",
+    [
+        [-30.0, (0.0, 1.0, 0.0, 0.0), [0.0, 1.0, 0.0]],
+        [-30.0, (1.0, 0.0, 0.0, 0.0), [-1.0, 0.0, 0.0]],
+        [30.0, (0.0, 1.0, 0.0, 0.0), [0.0, -1.0, 0.0]],
+        [30.0, (1.0, 0.0, 0.0, 0.0), [1.0, 0.0, 0.0]],
+    ],
+)
+def test_illum_offset_transit_geometry(del_dec, illum, exp):
     """
     At transit for a source south of the zenith, +El points north and +Az points west,
-    so a y-offset on ant 2 gives +v (north) and an x-offset gives -u (west).
+    so a y-offset on ant 2 gives +v (north) and an x-offset gives -u (west). For a
+    source transiting north of the zenith the whole frame is flipped.
     """
-    dec = SMA_LAT - np.deg2rad(30.0)
-    d_y = _illum_offsets(
-        ant_1_array=[1],
-        ant_2_array=[2],
-        ha=0.0,
-        dec=dec,
-        illum_dict={2: {"x0": 0.0, "y0": 1.0, "x1": 0.0, "y1": 0.0}},
-    )
-    np.testing.assert_allclose(d_y, [[0.0, 1.0, 0.0]], atol=1e-12)
-    d_x = _illum_offsets(
-        ant_1_array=[1],
-        ant_2_array=[2],
-        ha=0.0,
-        dec=dec,
-        illum_dict={2: {"x0": 1.0, "y0": 0.0, "x1": 0.0, "y1": 0.0}},
-    )
-    np.testing.assert_allclose(d_x, [[-1.0, 0.0, 0.0]], atol=1e-12)
-
-    # For a source transiting north of the zenith the whole frame is flipped
-    dec = SMA_LAT + np.deg2rad(30.0)
-    d_y = _illum_offsets(
-        ant_1_array=[1],
-        ant_2_array=[2],
-        ha=0.0,
-        dec=dec,
-        illum_dict={2: {"x0": 0.0, "y0": 1.0, "x1": 0.0, "y1": 0.0}},
-    )
-    np.testing.assert_allclose(d_y, [[0.0, -1.0, 0.0]], atol=1e-12)
-    d_x = _illum_offsets(
-        ant_1_array=[1],
-        ant_2_array=[2],
-        ha=0.0,
-        dec=dec,
-        illum_dict={2: {"x0": 1.0, "y0": 0.0, "x1": 0.0, "y1": 0.0}},
-    )
-    np.testing.assert_allclose(d_x, [[1.0, 0.0, 0.0]], atol=1e-12)
+    d_uvw = _illum_offsets(0.0, SMA_LAT + np.deg2rad(del_dec), {2: illum})
+    np.testing.assert_allclose(d_uvw, [exp], atol=1e-12)
 
 
 def test_illum_offset_parallactic_rotation():
@@ -973,13 +959,7 @@ def test_illum_offset_parallactic_rotation():
     dec = np.deg2rad(-5.0)
     ha = np.deg2rad(45.0)
     x_off, y_off = 0.3, -0.7
-    d = _illum_offsets(
-        ant_1_array=[1],
-        ant_2_array=[2],
-        ha=ha,
-        dec=dec,
-        illum_dict={2: {"x0": x_off, "y0": y_off, "x1": 0.0, "y1": 0.0}},
-    )
+    d = _illum_offsets(ha, dec, {2: (x_off, y_off, 0.0, 0.0)})
     q = erfa.pas(0.0, dec, ha, SMA_LAT)
     expected = [
         -x_off * np.cos(q) + y_off * np.sin(q),
@@ -989,75 +969,44 @@ def test_illum_offset_parallactic_rotation():
     np.testing.assert_allclose(d[0], expected, atol=1e-12)
     assert d[0, 2] == 0.0
 
-    # A source that crosses the prime vertical (dec > latitude) reaches a parallactic
+    # A source that transits north of the zenith (dec > latitude) reaches a parallactic
     # angle of +90 deg, where the zenith is due east of the source and an offset toward
     # +El must therefore map to +East (a pure rotation by +q would give -East).
-    from scipy.optimize import brentq
-
     dec = SMA_LAT + np.deg2rad(20.0)
-    ha_grid = np.linspace(0.05, np.pi / 2, 200)
-    q_grid = np.array([erfa.pas(0.0, dec, h, SMA_LAT) for h in ha_grid])
-    idx = np.argmax((q_grid[:-1] - np.pi / 2) * (q_grid[1:] - np.pi / 2) < 0)
-    ha_90 = brentq(
-        lambda h: erfa.pas(0.0, dec, h, SMA_LAT) - np.pi / 2,
-        ha_grid[idx],
-        ha_grid[idx + 1],
-    )
-    d = _illum_offsets(
-        ant_1_array=[1],
-        ant_2_array=[2],
-        ha=ha_90,
-        dec=dec,
-        illum_dict={2: {"x0": 0.0, "y0": 1.0, "x1": 0.0, "y1": 0.0}},
-    )
+    ha_90 = np.arccos(np.tan(SMA_LAT) / np.tan(dec))
+    np.testing.assert_allclose(erfa.pas(0.0, dec, ha_90, SMA_LAT), np.pi / 2)
+    d = _illum_offsets(ha_90, dec, {2: (0.0, 1.0, 0.0, 0.0)})
     np.testing.assert_allclose(d[0], [1.0, 0.0, 0.0], atol=1e-9)
 
 
 def test_illum_offset_antisymmetry_and_autos():
     dec = np.deg2rad(10.0)
     ha = np.deg2rad(-20.0)
-    illum_dict = {
-        1: {"x0": 0.1, "y0": 0.2, "x1": -0.3, "y1": 0.4},
-        2: {"x0": -0.5, "y0": 0.6, "x1": 0.7, "y1": -0.8},
-    }
-    d12 = _illum_offsets(
-        ant_1_array=[1], ant_2_array=[2], ha=ha, dec=dec, illum_dict=illum_dict
-    )
-    d21 = _illum_offsets(
-        ant_1_array=[2], ant_2_array=[1], ha=ha, dec=dec, illum_dict=illum_dict
-    )
-    d11 = _illum_offsets(
-        ant_1_array=[1], ant_2_array=[1], ha=ha, dec=dec, illum_dict=illum_dict
-    )
+    illum = {1: (0.1, 0.2, -0.3, 0.4), 2: (-0.5, 0.6, 0.7, -0.8)}
+    d12 = _illum_offsets(ha, dec, illum)
+    d21 = _illum_offsets(ha, dec, illum, ants=(2, 1))
+    d11 = _illum_offsets(ha, dec, illum, ants=(1, 1))
     np.testing.assert_allclose(d12, -d21, atol=1e-12)
     np.testing.assert_allclose(d11, 0.0, atol=1e-12)
     # Antennas absent from the dict have no offset
-    d13 = _illum_offsets(
-        ant_1_array=[1], ant_2_array=[3], ha=ha, dec=dec, illum_dict=illum_dict
-    )
-    d10 = _illum_offsets(
-        ant_1_array=[1], ant_2_array=[3], ha=ha, dec=dec, illum_dict={1: illum_dict[1]}
-    )
+    d13 = _illum_offsets(ha, dec, illum, ants=(1, 3))
+    d10 = _illum_offsets(ha, dec, {1: illum[1]}, ants=(1, 3))
     np.testing.assert_allclose(d13, d10, atol=1e-12)
 
 
 def test_illum_offset_elevation_dependence():
     """Cabin-fixed (x1, y1) terms rotate with elevation, primary-fixed ones do not."""
-    dec = SMA_LAT  # transits through the zenith, so el = 90 deg at ha = 0
-    illum_dict = {2: {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 0.0}}
-    # At el = 90 deg: X = x0 + y1 = 0, Y = y0 - x1 = -1 (in the dish frame)
-    d = _illum_offsets(
-        ant_1_array=[1], ant_2_array=[2], ha=0.0, dec=dec, illum_dict=illum_dict
-    )
-    np.testing.assert_allclose(np.linalg.norm(d[0]), 1.0, atol=1e-9)
-    # Near the horizon (el -> 0): X = x0 + x1 = 1, Y = y0 + y1 = 0
     import erfa
 
+    dec = SMA_LAT  # transits through the zenith, so el = 90 deg at ha = 0
+    illum = {2: (0.0, 0.0, 1.0, 0.0)}
+    # At el = 90 deg: X = x0 + y1 = 0, Y = y0 - x1 = -1 (in the dish frame)
+    d = _illum_offsets(0.0, dec, illum)
+    np.testing.assert_allclose(np.linalg.norm(d[0]), 1.0, atol=1e-9)
+    # Near the horizon (el -> 0): X = x0 + x1 = 1, Y = y0 + y1 = 0
     for ha in np.deg2rad([-89.0, 89.0]):
         _, el = erfa.hd2ae(ha, dec, SMA_LAT)
-        d = _illum_offsets(
-            ant_1_array=[1], ant_2_array=[2], ha=ha, dec=dec, illum_dict=illum_dict
-        )
+        d = _illum_offsets(ha, dec, illum)
         q = erfa.pas(0.0, dec, ha, SMA_LAT)
         X, Y = np.cos(el), -np.sin(el)
         np.testing.assert_allclose(
@@ -1071,18 +1020,9 @@ def test_illum_offset_frame_pa():
     """The frame rotation follows calc_uvw (a rotation of (u, v) by +frame_pa)."""
     dec = np.deg2rad(-5.0)
     ha = np.deg2rad(30.0)
-    illum_dict = {2: {"x0": 0.4, "y0": 0.3, "x1": 0.0, "y1": 0.0}}
-    d0 = _illum_offsets(
-        ant_1_array=[1], ant_2_array=[2], ha=ha, dec=dec, illum_dict=illum_dict
-    )
-    d1 = _illum_offsets(
-        ant_1_array=[1],
-        ant_2_array=[2],
-        ha=ha,
-        dec=dec,
-        illum_dict=illum_dict,
-        frame_pa=np.array([np.pi / 2]),
-    )
+    illum = {2: (0.4, 0.3, 0.0, 0.0)}
+    d0 = _illum_offsets(ha, dec, illum)
+    d1 = _illum_offsets(ha, dec, illum, frame_pa=np.pi / 2)
     np.testing.assert_allclose(d1[0], [-d0[0, 1], d0[0, 0], 0.0], atol=1e-12)
     # Compare directly against calc_uvw's own frame rotation of a uvw vector
     d_ref = utils.phasing.calc_uvw(
@@ -1091,42 +1031,22 @@ def test_illum_offset_frame_pa():
         frame_pa=np.array([0.3]),
         use_ant_pos=False,
     )
-    d2 = _illum_offsets(
-        ant_1_array=[1],
-        ant_2_array=[2],
-        ha=ha,
-        dec=dec,
-        illum_dict=illum_dict,
-        frame_pa=np.array([0.3]),
-    )
+    d2 = _illum_offsets(ha, dec, illum, frame_pa=0.3)
     np.testing.assert_allclose(d2, d_ref, atol=1e-12)
 
 
-def test_illum_offset_errors():
-    with pytest.raises(KeyError, match="Invalid keys in illum_dict."):
-        _illum_offsets(
-            ant_1_array=[1],
-            ant_2_array=[2],
-            ha=0.0,
-            dec=0.0,
-            illum_dict={2: {"x0": 1.0}},
-        )
-    with pytest.raises(ValueError, match="Antenna numbers in illum_dict must be in"):
-        _illum_offsets(
-            ant_1_array=[1],
-            ant_2_array=[2],
-            ha=0.0,
-            dec=0.0,
-            illum_dict={42: {"x0": 1.0, "y0": 0.0, "x1": 0.0, "y1": 0.0}},
-        )
-    with pytest.raises(ValueError, match="Values in ant_2_array out of range"):
-        _illum_offsets(
-            ant_1_array=[1],
-            ant_2_array=[42],
-            ha=0.0,
-            dec=0.0,
-            illum_dict={2: {"x0": 1.0, "y0": 0.0, "x1": 0.0, "y1": 0.0}},
-        )
+@pytest.mark.parametrize(
+    "illum,ants,err_type,err_msg",
+    [
+        [{2: {"x0": 1.0}}, (1, 2), KeyError, "Invalid keys in illum_dict."],
+        [{42: (1.0, 0.0, 0.0, 0.0)}, (1, 2), ValueError, "Ant numbers in illum"],
+        [{2: (1.0, 0.0, 0.0, 0.0)}, (42, 2), ValueError, "Values in ant_1_array out"],
+        [{2: (1.0, 0.0, 0.0, 0.0)}, (1, 42), ValueError, "Values in ant_2_array out"],
+    ],
+)
+def test_illum_offset_errors(illum, ants, err_type, err_msg):
+    with pytest.raises(err_type, match=err_msg):
+        _illum_offsets(0.0, 0.0, illum, ants=ants)
 
 
 def test_read_mir_illum_dict():
@@ -1176,20 +1096,8 @@ def test_read_mir_illum_dict():
     uv_corr.history = uv_plain.history
     assert uv_corr == uv_plain
 
-
-def test_read_mir_illum_dict_single_receiver():
-    """No receiver-mix warning when a single receiver is read."""
-    illum_dict = {1: {"x0": 0.1, "y0": 0.0, "x1": 0.0, "y1": 0.0}}
-    uv_corr = UVData()
-    with check_warnings(
-        UserWarning,
-        match=[
-            "Pre v.4 MIR file format detected",
-            "fall outside the archived doppler-tracking record",
-            "> 25 ms errors detected reading in LST values from MIR data. ",
-            "The lst_array is not self-consistent with the time_array and telescope ",
-        ],
-    ):
+    # There is no warning about a mix of receivers when only one of them is read.
+    with check_warnings(UserWarning, match=warn_list):
         uv_corr.read(fetch_data("sma_mir"), illum_dict=illum_dict, receivers=["230"])
     assert "illumination offset corrections to uvw coordinates" in uv_corr.history
 
@@ -1213,3 +1121,113 @@ def test_fix_tsys_on_read():
     pol_idx = np.indices(plain.data_array.shape)[2]
     expected = np.where(pol_idx == 0, (tsys_4 / tsys_1) ** 0.5, 1.0)
     np.testing.assert_allclose(ratio, expected[good], rtol=1e-6)
+
+
+@pytest.mark.parametrize("load_unflagged", [True, False])
+def test_read_mir_load_unflagged(mir_data, sma_mir, tmp_path, load_unflagged):
+    """Flagged records are left out when reading, unless they are asked for."""
+    filepath = os.path.join(tmp_path, "flagged")
+    # Mark the first chunk as bad, using the operator flag of the online system.
+    mir_data.sp_data.set_value("flags", 262144, where=("corrchunk", "eq", 1))
+    mir_data.write(filepath, load_data=True)
+
+    warn_list = ["Pre v.4 MIR file format detected", "fall outside the archived"]
+    warn_list += ["> 25 ms errors detected reading in LST values from MIR data."]
+    warn_list += ["The lst_array is not self-consistent with the time_array"]
+    uv = UVData()
+    with check_warnings(UserWarning, match=warn_list):
+        uv.read_mir(filepath, load_unflagged=load_unflagged)
+
+    flagged = np.isin(sma_mir.flex_spw_id_array, [-1, 1])
+    keep = ~flagged if load_unflagged else slice(None)
+    assert np.array_equal(uv.spw_array, np.unique(sma_mir.flex_spw_id_array[keep]))
+    for func in [np.all, np.any]:
+        assert np.array_equal(func(uv.flag_array, axis=(0, 2)), flagged[keep])
+    np.testing.assert_allclose(
+        uv.data_array[:, ~flagged[keep]], sma_mir.data_array[:, ~flagged]
+    )
+
+
+def test_read_mir_fix_int_dict(sma_mir, tmp_path):
+    """A file whose integrations are not where the metadata put them is repairable."""
+    filepath = os.path.join(tmp_path, "shifted")
+    shutil.copytree(fetch_data("sma_mir"), filepath)
+    # Put an empty integration, which the metadata know nothing of, ahead of the rest.
+    with open(os.path.join(filepath, "sch_read"), "rb") as file:
+        packdata = file.read()
+    with open(os.path.join(filepath, "sch_read"), "wb") as file:
+        file.write(np.array([99, 0], dtype="<i4").tobytes() + packdata)
+
+    warn_list = ["Pre v.4 MIR file format detected", "fall outside the archived"]
+    warn_list += ["> 25 ms errors detected reading in LST values from MIR data."]
+    uv = UVData()
+    with (
+        check_warnings(UserWarning, match=warn_list),
+        pytest.raises(MirPackdataError, match="fix_int_dict=True"),
+    ):
+        uv.read_mir(filepath)
+
+    warn_list += ["The lst_array is not self-consistent with the time_array"]
+    with check_warnings(UserWarning, match=warn_list):
+        uv.read_mir(filepath, fix_int_dict=True)
+    for attr in ["data_array", "flag_array", "nsample_array"]:
+        assert np.array_equal(getattr(uv, attr), getattr(sma_mir, attr))
+
+
+def test_read_mir_multi_file_otf(mir_data, sma_mir, tmp_path):
+    """Read two files at once, where the second is an OTF scan of another source."""
+    filepath = os.path.join(tmp_path, "otf")
+    offsets = (300.0, -200.0)
+    mir_data.in_data["obsmode"] = 3
+    mir_data.in_data["offx"], mir_data.in_data["offy"] = offsets
+    mir_data.in_data["mjd"] += 10.0 / 86400.0
+    mir_data.codes_data.set_value("code", "otf_src", where=("v_name", "eq", "source"))
+    # Files are only concatenated if none of their metadata are duplicated
+    for attr, field in {"bl": "ampave", "sp": "tau0", "we": "Tamb"}.items():
+        getattr(mir_data, attr + "_data")[field] += 1
+    mir_data.eng_data["ambient_load_temperature"] += 1
+    mir_data.write(filepath, load_data=True)
+
+    # Only `read_mir` combines the files up front, `read` handles them one at a time
+    warn_list = ["Pre v.4 MIR file format detected", "fall outside the archived"] * 2
+    warn_list += ["> 25 ms errors detected reading in LST values from MIR data."]
+    warn_list += ["SMA OTF detected, adjusting phase centers."]
+    warn_list += ["The lst_array is not self-consistent with the time_array"]
+    uv = UVData()
+    with check_warnings(UserWarning, match=warn_list):
+        uv.read_mir([fetch_data("sma_mir"), filepath])
+
+    otf = uv.time_array > uv.time_array.min()
+    assert (uv.Ntimes, uv.Nblts, otf.sum()) == (2, 2 * sma_mir.Nblts, sma_mir.Nblts)
+
+    # The integration from the first file is the same as when it is read on its own
+    for attr in ["uvw_array", "data_array", "flag_array", "phase_center_app_ra"]:
+        assert np.array_equal(getattr(uv, attr)[~otf], getattr(sma_mir, attr)), attr
+
+    # The OTF integration gets its own phase center, displaced by the recorded offsets
+    # (the positions recorded in the test file are themselves only good to ~0.5")
+    cat_entry = uv.phase_center_catalog[uv.phase_center_id_array[otf][0]]
+    assert cat_entry["cat_name"] == "otf_src"
+    assert cat_entry["info_source"] == "pyuvdata-generated (OTF)"
+    ref_entry = sma_mir.phase_center_catalog[1]
+    old_pos = SkyCoord(ref_entry["cat_lon"], ref_entry["cat_lat"], unit="rad")
+    new_pos = SkyCoord(cat_entry["cat_lon"], cat_entry["cat_lat"], unit="rad")
+    new_offsets = [off.arcsec for off in old_pos.spherical_offsets_to(new_pos)]
+    np.testing.assert_allclose(new_offsets, offsets, atol=1)
+
+    # The apparent coordinates match the new phase center, and the visibilities have
+    # been rotated to it, following the change in w
+    uv_check = uv.copy()
+    uv_check._set_app_coords_helper()
+    for attr in ["app_ra", "app_dec", "frame_pa"]:
+        np.testing.assert_allclose(
+            getattr(uv, "phase_center_" + attr)[otf],
+            getattr(uv_check, "phase_center_" + attr)[otf],
+            atol=1e-9,
+        )
+    delta_w = uv.uvw_array[otf, 2] - sma_mir.uvw_array[:, 2]
+    assert np.all(np.abs(delta_w) > 1e-3)
+    phasor = np.exp(-2j * np.pi * np.outer(delta_w, uv.freq_array) / const.c.value)
+    np.testing.assert_allclose(
+        uv.data_array[otf], sma_mir.data_array * phasor[:, :, None], rtol=1e-5
+    )

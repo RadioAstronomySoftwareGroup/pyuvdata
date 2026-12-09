@@ -56,15 +56,18 @@ def reference_scaled(packdata, sidx, nchan_arr, norm, wt_val, all_flag):
     return np.concatenate(data), np.concatenate(flags), np.concatenate(weights)
 
 
-def run_scaled(kernel, packdata, sidx, nchan_arr, out_off, norm, wt_val, all_flag):
-    ntot = int(nchan_arr.sum())
-    data = np.empty(ntot, np.complex64)
-    flags = np.empty(ntot, bool)
-    weights = np.empty(ntot, np.float32)
-    kernel(
-        packdata, sidx, nchan_arr, out_off, norm, wt_val, all_flag, data, flags, weights
-    )
-    return data, flags, weights
+def run_scaled(*args, ntot=NREC * NCHAN, **kwargs):
+    # Call the kernel with a new set of output buffers, which are handed back. Unless
+    # told otherwise, records are neither shifted nor averaged.
+    out = [np.empty(ntot, dtype) for dtype in (np.complex64, bool, np.float32)]
+    nrec = len(args[1])
+    regrid = {
+        "chan_shift": np.zeros(nrec, dtype=int),
+        "chan_frac": np.zeros(nrec, dtype=float),
+        "chan_avg": np.ones(nrec, dtype=int),
+    }
+    mir_numba.unpack_scaled(*args, *out, **{**regrid, **kwargs})
+    return out
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -86,14 +89,7 @@ def test_unpack_scaled(dtype, add_flags, ramp):
     norm = np.stack([norm_val, np.ones(NREC)], axis=1) * np.exp(1j * pha_arr)
 
     numba_data, numba_flags, numba_weights = run_scaled(
-        mir_numba.unpack_scaled,
-        packdata,
-        sidx,
-        nchan_arr,
-        out_off,
-        norm,
-        wt_val,
-        all_flag,
+        packdata, sidx, nchan_arr, out_off, norm, wt_val, all_flag
     )
     ref_data, ref_flags, ref_weights = reference_scaled(
         packdata, sidx, nchan_arr, norm_val, wt_val, all_flag
@@ -130,14 +126,7 @@ def test_unpack_scaled_ragged():
     all_flag = np.zeros(len(nchan_arr), bool)
 
     numba_data, numba_flags, numba_weights = run_scaled(
-        mir_numba.unpack_scaled,
-        packdata,
-        sidx,
-        nchan_arr,
-        out_off,
-        norm,
-        wt_val,
-        all_flag,
+        packdata, sidx, nchan_arr, out_off, norm, wt_val, all_flag, ntot=200
     )
     ref_data, ref_flags, ref_weights = reference_scaled(
         packdata, sidx, nchan_arr, norm[:, 0].real, wt_val, all_flag
@@ -148,41 +137,29 @@ def test_unpack_scaled_ragged():
     assert np.array_equal(numba_weights, ref_weights)
 
 
-def test_copy_recarray_autos():
-    nvals_arr = np.full(NREC, NCHAN, dtype=np.int64)
-    sidx = (np.arange(NREC) * NCHAN).astype(np.int64)
-    packdata = np.random.standard_normal(NREC * NCHAN).astype(np.float32)
-    packdata[::17] = np.nan
+@pytest.mark.parametrize(
+    "dtype,nvals,sidx",
+    [
+        [np.float32, [NCHAN] * NREC, None],  # autos
+        [np.int16, [13, 129, 129, 13], None],  # raw crosses, w/ pseudo-cont records
+        [np.int16, [5, 5], [10, 50]],  # a subset of the records
+    ],
+)
+def test_copy_records(dtype, nvals, sidx):
+    nvals_arr = np.array(nvals, dtype=np.int64)
+    out_off = np.concatenate(([0], np.cumsum(nvals_arr)[:-1]))
+    sidx = out_off if sidx is None else np.array(sidx, dtype=np.int64)
+    packdata = np.arange(sidx[-1] + nvals_arr[-1] + 10).astype(dtype)
+    if dtype == np.float32:
+        packdata[::17] = np.nan
 
-    data = np.empty(NREC * NCHAN, np.float32)
-    mir_numba.copy_records(packdata, sidx, nvals_arr, sidx, data)
-
-    assert np.array_equal(data, packdata, equal_nan=True)
-
-
-def test_copy_recarray_raw():
-    nvals_arr = np.array([13, 129, 129, 13], dtype=np.int64)
-    sidx = np.concatenate(([0], np.cumsum(nvals_arr)[:-1])).astype(np.int64)
-    out_off = sidx.copy()
-    packdata = np.random.randint(-100, 100, int(nvals_arr.sum())).astype(np.int16)
-    out = np.empty(int(nvals_arr.sum()), np.int16)
-
+    out = np.empty(nvals_arr.sum(), dtype)
     mir_numba.copy_records(packdata, sidx, nvals_arr, out_off, out)
-    assert np.array_equal(out, packdata)
+    exp = [packdata[idx : idx + nvals] for idx, nvals in zip(sidx, nvals, strict=True)]
+    assert np.array_equal(out, np.concatenate(exp), equal_nan=True)
     # A genuine copy, not a view onto the source.
-    out[0] += 1
-    assert out[0] != packdata[0]
-
-
-def test_copy_recarray_subset():
-    packdata = np.arange(100, dtype=np.int16)
-    sidx = np.array([10, 50], dtype=np.int64)
-    nvals_arr = np.array([5, 5], dtype=np.int64)
-    out_off = np.array([0, 5], dtype=np.int64)
-    out = np.empty(10, np.int16)
-
-    mir_numba.copy_records(packdata, sidx, nvals_arr, out_off, out)
-    assert np.array_equal(out, np.concatenate([np.arange(10, 15), np.arange(50, 55)]))
+    out[1] += 1
+    assert out[1] != packdata[sidx[0] + 1]
 
 
 @pytest.mark.parametrize("chan_avg", [1, 2, 30, 240])
@@ -199,14 +176,7 @@ def test_unpack_scaled_regrid(chan_avg, chan_shift, chan_frac):
     all_flag = np.zeros(NREC, bool)
     all_flag[0] = True
     data, flags, weights = run_scaled(
-        mir_numba.unpack_scaled,
-        packdata,
-        sidx,
-        nchan_arr,
-        out_off,
-        norm,
-        wt_val,
-        all_flag,
+        packdata, sidx, nchan_arr, out_off, norm, wt_val, all_flag, ntot=NREC * nchan
     )
 
     shift_tuple = MirParser._generate_chanshift_kernel(
@@ -226,20 +196,9 @@ def test_unpack_scaled_regrid(chan_avg, chan_shift, chan_frac):
     ref_dict = MirParser._rechunk_data(ref_dict, [chan_avg] * NREC)
 
     nout = nchan // chan_avg
-    out_data = np.empty(NREC * nout, np.complex64)
-    out_flags = np.empty(NREC * nout, bool)
-    out_weights = np.empty(NREC * nout, np.float32)
-    mir_numba.unpack_scaled(
-        packdata,
-        sidx,
-        nchan_arr,
-        np.arange(NREC) * nout,
-        norm,
-        wt_val,
-        all_flag,
-        out_data,
-        out_flags,
-        out_weights,
+    out_data, out_flags, out_weights = run_scaled(
+        *(packdata, sidx, nchan_arr, np.arange(NREC) * nout, norm, wt_val, all_flag),
+        ntot=NREC * nout,
         chan_shift=np.full(NREC, chan_shift),
         chan_frac=np.full(NREC, chan_frac, dtype=float),
         chan_avg=np.full(NREC, chan_avg),
@@ -257,6 +216,36 @@ def test_unpack_scaled_regrid(chan_avg, chan_shift, chan_frac):
     np.testing.assert_allclose(out_weights, ref_weights, rtol=1e-5)
 
 
+def test_unpack_scaled_regrid_mixed():
+    """Each record is shifted and averaged (or not) according to its own values."""
+    nchan = 480
+    packdata, sidx, nchan_arr, _ = make_packdata(nchan=nchan)
+    args = (np.ones((NREC, 2), np.complex128), np.ones(NREC, np.float32))
+    args += (np.zeros(NREC, bool),)
+    # Alternate between leaving records as they are, and shifting/averaging them.
+    params = {"chan_shift": [0, 3], "chan_frac": [0.0, 0.3], "chan_avg": [1, 2]}
+    pick = np.arange(NREC) % 2
+    out_nchan = nchan_arr // np.array(params["chan_avg"])[pick]
+    out_off = np.cumsum(out_nchan) - out_nchan
+    mixed = run_scaled(
+        *(packdata, sidx, nchan_arr, out_off, *args),
+        ntot=out_nchan.sum(),
+        **{key: np.array(val)[pick] for key, val in params.items()},
+    )
+
+    for idx in range(2):
+        nout = nchan // params["chan_avg"][idx]
+        uniform = run_scaled(
+            *(packdata, sidx, nchan_arr, np.arange(NREC) * nout, *args),
+            ntot=NREC * nout,
+            **{key: np.full(NREC, val[idx]) for key, val in params.items()},
+        )
+        for irec in np.nonzero(pick == idx)[0]:
+            for mix_arr, uni_arr in zip(mixed, uniform, strict=True):
+                mix_rec = mix_arr[out_off[irec] : out_off[irec] + nout]
+                assert np.array_equal(mix_rec, uni_arr[irec * nout : (irec + 1) * nout])
+
+
 @pytest.mark.parametrize("apply_bp", [True, False])
 @pytest.mark.parametrize("add_flags", [True, False])
 def test_unpack_scaled_cal(apply_bp, add_flags):
@@ -267,14 +256,7 @@ def test_unpack_scaled_cal(apply_bp, add_flags):
     wt_val = rng.uniform(0.5, 2.0, NREC).astype(np.float32)
     all_flag = np.zeros(NREC, bool)
     data, flags, weights = run_scaled(
-        mir_numba.unpack_scaled,
-        packdata,
-        sidx,
-        nchan_arr,
-        out_off,
-        norm,
-        wt_val,
-        all_flag,
+        packdata, sidx, nchan_arr, out_off, norm, wt_val, all_flag
     )
 
     # Three solutions, with every fourth record having none (and so flagged).
@@ -311,18 +293,8 @@ def test_unpack_scaled_cal(apply_bp, add_flags):
         "bp_flags": bp_flags if apply_bp else None,
         "flag_bytes": flag_bytes if add_flags else None,
     }
-    mir_numba.unpack_scaled(
-        packdata,
-        sidx,
-        nchan_arr,
-        out_off,
-        norm,
-        wt_val,
-        all_flag,
-        data,
-        flags,
-        weights,
-        **compass_cal,
+    data, flags, weights = run_scaled(
+        packdata, sidx, nchan_arr, out_off, norm, wt_val, all_flag, **compass_cal
     )
 
     # Where numpy runs complex multiplication with fused multiply-adds (e.g., on AVX2),

@@ -101,22 +101,29 @@ def calc_delta_uvw_from_offset_illum(
         Y(el) = y0 - x1 sin(el) + y1 cos(el)
 
     where ``(x0, y0)`` is fixed with respect to the primary and ``(x1, y1)`` is fixed
-    with respect to the receiver cabin (and therefore rotates with elevation as seen
-    on the primary). These are rotated by the parallactic angle and frame position angle
-    (`frame_pa`), to produce antenna-based offsets, which can then be used to update
+    in the receiver cabin frame (rotating with elevation on the primary).  These are
+    additionally rotated by the parallactic angle and frame position angle (`frame_pa`),
+    to produce antenna-based offsets in the sky frame, which can then be used to update
     the uvw coordinates for each baseline.
 
     Parameters
     ----------
-    illum_dict : dict
-        Dictionary which defines the illumination offset constants for each antenna.
-        Keys are matched to antenna numbers, values are themselves dicts containing four
-        key/value pairs - "x0" (constant horizontal offset, fixed to the primary), "y0"
-        (constant vertical offset), "x1" (horizontal offset fixed to the receiver cabin,
-        i.e. before the Nasmyth mirror), "y1" (vertical offset fixed to the receiver
-        cabin). Values are in units of meters, as realized on the primary, in the
-        dish frame described above. Antennas not present in the dict are assumed to have
-        no offset.
+        illum_dict : dict
+            Dictionary which defines the illumination (antenna phase-center) offsets
+            for each antenna, used to correct the uv-coordinates to account for the
+            effective shift in antenna position, as a function of elevation, antenna,
+            and receiver (see `MirParser.calc_delta_uvw_from_offset_illum`). Keys are
+            matched to antenna number, with values containing a dict with four key-value
+            pairs:
+                "x0" - constant horizontal offset, fixed to the primary,
+                "y0" - constant vertical offset,
+                "x1" - horizontal offset fixed to the receiver cabin,
+                "y1" - vertical offset fixed to the receiver cabin.
+            Values are in units of meters, as realized on the primary (with positive
+            values aligned to increasing azimith/elevation). Since uvw-coordinates are
+            shared across spectral windows and polarizations, data from receivers with
+            different offsets should be read separately. Default is None (no correction
+            applied).
     ant_1_array : ndarray of int
         Number of the first antenna in a given baseline pair. Shape (Nblts,).
     ant_2_array : ndarray of int
@@ -128,8 +135,8 @@ def calc_delta_uvw_from_offset_illum(
         Apparent declination of the pointing center for each baseline record.
         Shape (Nblts,), units of radians.
     frame_pa : ndarray of float or None
-        Frame position angle for each baseline record (rotation between the apparent
-        frame and the frame of the sky coordinates), shape (Nblts,), units of radians.
+        Frame position angle for each baseline record (angle between the apparent
+        and sky coordinate frames), shape (Nblts,), units of radians.
         If None, no frame rotation is applied.
     lst_array : ndarray of float
         LST value for each baseline-time record. Shape (Nblts,), units of radians.
@@ -140,7 +147,6 @@ def calc_delta_uvw_from_offset_illum(
     -------
     uvw_offsets : ndarray of float
         Offsets to be added to the uvw coordinates, shape (Nblts, 3), units of meters.
-        The w-component is always zero.
     """
     import erfa
 
@@ -148,6 +154,7 @@ def calc_delta_uvw_from_offset_illum(
     fix_y = np.zeros(MAX_SMA_ANTENNA_NUMBER + 1)
     rot_x = np.zeros(MAX_SMA_ANTENNA_NUMBER + 1)
     rot_y = np.zeros(MAX_SMA_ANTENNA_NUMBER + 1)
+    # Convert antenna arrays to numpy arrays for indexing
     ant_1_array = np.asarray(ant_1_array)
     ant_2_array = np.asarray(ant_2_array)
 
@@ -162,7 +169,7 @@ def calc_delta_uvw_from_offset_illum(
 
     try:
         for ant, indv_dict in illum_dict.items():
-            # Allow string keys, e.g. from a JSON-loaded dict
+            # Convert string keys to integers (if needed)
             ant = int(ant)
             fix_x[ant] = indv_dict["x0"]
             fix_y[ant] = indv_dict["y0"]
@@ -172,12 +179,10 @@ def calc_delta_uvw_from_offset_illum(
         raise KeyError("Invalid keys in illum_dict.") from err
     except (IndexError, ValueError) as err:
         raise ValueError(
-            f"Antenna numbers in illum_dict must be in [0, {MAX_SMA_ANTENNA_NUMBER}]."
+            f"Ant numbers in illum_dict must be between 0 and {MAX_SMA_ANTENNA_NUMBER}."
         ) from err
 
-    # Elevation of the pointing center, which sets how the cabin-fixed offsets appear
-    # on the primary, and the parallactic angle, which sets how the dish frame is
-    # oriented on the sky.
+    # Get the elevation for taking into account the Nasmyth rotation
     _, el_arr = erfa.hd2ae(lst_array - app_ra, app_dec, telescope_lat)
 
     # Differential offset (ant2 - ant1) in the dish frame, evaluated on the primary
@@ -191,18 +196,17 @@ def calc_delta_uvw_from_offset_illum(
         + (rot_y[ant_2_array] - rot_y[ant_1_array]) * cos_el
     )
 
-    # Project onto (East, North) in the apparent frame. Note the reflection -- the
-    # (+Az, +El) frame is left-handed on the sky -- so this is not a pure rotation.
+    # Get the parallactic angle for each baseline record
     pa_array = utils.phasing.calc_parallactic_angle(
         app_ra=app_ra, app_dec=app_dec, lst_array=lst_array, telescope_lat=telescope_lat
     )
+    # if the frame_pa is defined, subtract it (handedness is reversed)
     if frame_pa is not None:
-        # Note that the frame PA is defined on the sky, so the handedness is reversed.
         pa_array -= frame_pa
 
     cos_pa, sin_pa = np.cos(pa_array), np.sin(pa_array)
-    uvw_offsets = np.zeros((len(ant_1_array), 3))
-
+    uvw_offsets = np.zeros((ant_1_array.size, 3))
+    # Throw in rotated offsets from ENU -> UVW frame
     uvw_offsets[:, 0] = -del_x * cos_pa + del_y * sin_pa
     uvw_offsets[:, 1] = del_x * sin_pa + del_y * cos_pa
 
@@ -236,6 +240,7 @@ class Mir(UVData):
         select_where=None,
         apply_tsys=True,
         apply_flags=True,
+        load_unflagged=True,
         apply_dedoppler=None,
         illum_dict=None,
         fix_tsys=None,
@@ -244,6 +249,7 @@ class Mir(UVData):
         compass_soln=None,
         swarm_only=True,
         codes_check=True,
+        fix_int_dict=False,
         metadata_only=False,
         run_check=True,
         check_extra=True,
@@ -258,13 +264,15 @@ class Mir(UVData):
         # We want to sure that the mir file is v3 compliant, since correctly filling
         # values into a UVData object depends on that.
         if isinstance(filepath, list):
-            mir_data = MirParser(filepath=filepath[0])
+            mir_data = MirParser(filepath=filepath[0], fix_int_dict=fix_int_dict)
             for file in filepath[1:]:
-                mir_data += MirParser(filepath=file)
+                mir_data += MirParser(filepath=file, fix_int_dict=fix_int_dict)
 
             mir_data.read_compass_solns(filename=compass_soln)
         else:
-            mir_data = MirParser(filepath=filepath, compass_soln=compass_soln)
+            mir_data = MirParser(
+                filepath=filepath, compass_soln=compass_soln, fix_int_dict=fix_int_dict
+            )
 
         if fix_tsys is not None:
             for rx, antennas in fix_tsys.items():
@@ -313,6 +321,8 @@ class Mir(UVData):
                 select_where += [("band", "ne", "c1")]
             if swarm_only:
                 select_where += [("correlator", "eq", 1)]
+            if load_unflagged:
+                select_where += [("flags", "eq", 0)]
 
         if select_where:
             mir_data.select(where=select_where)
@@ -453,9 +463,9 @@ class Mir(UVData):
             If set to True, data will be corrected for any doppler-tracking performed
             during observations, and brought into the topocentric rest frame (default
             for UVData objects), interpolating between channels where needed. If set to
-            None, the correction is instead rounded to whole channels as recorded on
-            disk (i.e., ahead of any averaging from `rechunk`), which needs no
-            interpolation. If set to False, no correction is applied. Default is None.
+            None, the correction is rounded to the nearest whole channel (at the native
+            resolution, before any averaging from `rechunk`), so that no interpolation
+            is needed. If set to False, no correction is applied. Default is None.
         metadata_only : bool
             Read in only the metadata, ignore visibility data. Default is False.
         illum_dict : dict
@@ -518,15 +528,17 @@ class Mir(UVData):
             # If only one pol is found, and the polarization dictionary has only four
             # codes + four unique index codes, then we actually need to verify this is
             # a single pol observation, since the current system has a quirk that it
-            # marks both X- and Y-pol receivers as the same polarization. The codes for
-            # hh, vv, hv, and vh are found by label (some 2026 files list them as bb,
-            # aa, ba, and ab), or else by position.
+            # marks both X- and Y-pol receivers as the same polarization.
             pol_arr = np.zeros_like(sp_bl_idx)
+
+            # Generate a lookup dictionary for the polarization codes, pushing
+            # everything to lowercase to make things consistent.
             icodes = {
                 convert_code_map.get(code.lower(), code.lower()): icode_dict[code]
                 for code in mir_data.codes_data.get_codes("pol", return_dict=False)
             }
 
+            # Plug in pol values based on the receiver masks and the icodes mapping.
             pol_arr[np.logical_and(ant1_rxa_mask, ant2_rxa_mask)] = icodes.get("hh", 0)
             pol_arr[np.logical_and(ant1_rxb_mask, ant2_rxb_mask)] = icodes.get("vv", 1)
             pol_arr[np.logical_and(ant1_rxa_mask, ant2_rxb_mask)] = icodes.get("hv", 2)
@@ -846,8 +858,6 @@ class Mir(UVData):
             "adec",
             "isource",
             "rinteg",
-            "rar",
-            "decr",
             "offx",
             "offy",
             "inhid",
@@ -871,8 +881,6 @@ class Mir(UVData):
         ant_2_array = np.zeros(Nblts, dtype=int)
         uvw_array = np.zeros((Nblts, 3), dtype=float)
         phase_center_id_array = np.zeros(Nblts, dtype=int)
-        cat_ra = np.zeros(Nblts, dtype=float)
-        cat_dec = np.zeros(Nblts, dtype=float)
         off_ra = np.zeros(Nblts, dtype=float)
         off_dec = np.zeros(Nblts, dtype=float)
         obs_mode = np.zeros(Nblts, dtype=float)
@@ -895,8 +903,6 @@ class Mir(UVData):
             phase_center_id_array[blt_key] = temp_dict["isource"]
             app_ra[blt_key] = temp_dict["ara"]
             app_dec[blt_key] = temp_dict["adec"]
-            cat_ra[blt_key] = temp_dict["rar"]
-            cat_dec[blt_key] = temp_dict["decr"]
             off_ra[blt_key] = temp_dict["offx"]
             off_dec[blt_key] = temp_dict["offy"]
             inhid_array[blt_key] = temp_dict["inhid"]
@@ -982,7 +988,7 @@ class Mir(UVData):
                 cat_id=int(sou_id),
             )
 
-            if all(mir_data.in_data["obsmode"][source_mask] == 0):
+            if any(source_mask) and all(mir_data.in_data["obsmode"][source_mask] == 0):
                 # See if the ra/dec positions change by more than an arcminute, and if
                 # so, raise a warning to the user since this isn't common (assuming
                 # single pointing data, which `obs_mode == 0` signifies)
@@ -1029,20 +1035,17 @@ class Mir(UVData):
         self._filename.form = (1,)
 
         if not metadata_only:
-            # Start the heavy lifting of loading the full data. Create arrays to plug
-            # visibilities and flags into, in the (Nblts, Nfreqs, Npols) shape that
-            # UVData expects. MIR records arrive one (blt, pol, channel-range) at a
-            # time, so filling this shape means writing with a stride of Npols rather
-            # than contiguously. That costs the fill about 20%, but downstream processes
-            # runs 2x faster.
+            # Start the heavy lifting of loading the full data. Create arrays to write
+            # the visibilities and flags into, with the shape UVData expects. Note that
+            # this creates a stride across Npols (which costs ~20% in speed, but makes
+            # downstream stuff run 2x faster)
             self.data_array = np.zeros((Nblts, Nfreqs, Npols), dtype=np.complex64)
             self.flag_array = np.ones((Nblts, Nfreqs, Npols), dtype=bool)
             self.nsample_array = np.zeros((Nblts, Nfreqs, Npols), dtype=np.float32)
 
             if (apply_dedoppler is not False) and (mir_data.vis_data is None):
-                # Done ahead of loading, so that the shift is applied as the data are
-                # read in, before any spectral averaging. With None, the shift is only
-                # rounded to whole channels on disk (see `redoppler_data`).
+                # Load in the doppler correction here, so that it can be applied as the
+                # data are read in.
                 mir_data.redoppler_data(
                     kernel_type="cubic" if apply_dedoppler else "nearest"
                 )
@@ -1190,12 +1193,9 @@ class Mir(UVData):
                 self.phase_center_id_array[inhid_mask] = cat_id
 
         if illum_dict is not None:
-            # Correct the uvw coordinates for the displacement of the antenna phase
-            # centers caused by illumination offsets. This is done last so as to capture
-            # offsets from mosaicking/OTF. Note that re-deriving uvw values from the
-            # antenna positions afterwards will discard this correction, although it
-            # can be re-applied by adding the output of
-            # `calc_delta_uvw_from_offset_illum` back on to `uvw_array`.
+            # Correct the uv-coordinates for the illumination offsets of the antennas,
+            # after correction for OTF/mosaicking. Note that rederiving uvw-coords will
+            # overwrite this correction.
             if len(np.unique(mir_data.bl_data["ant1rx"])) > 1:
                 warnings.warn(
                     "Data from more than one receiver are present, but the uvw "

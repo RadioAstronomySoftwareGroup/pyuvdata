@@ -69,10 +69,10 @@ STREAM_BATCH_SIZE = 8
 # we've already had one version update that was incompatible with a prior version.
 COMPASS_SUPPORTED_VERSIONS = frozenset([(0, 12), (0, 13)])
 
-# Where `_read_compass_solns` finds each dataset it requires, by format version. 0.12 is
-# a MATLAB -v7.3 file; 0.13 is the plain HDF5 track file described in SMA-COMPASS's
-# docs/compass_track_format.md. The datasets have the same shapes in both, except that
-# 0.12 records 1D arrays as (1, N).
+# Location of each dataset that `_read_compass_solns` needs, by format version. v0.12
+# files are written by MATLAB (-v7.3), and v0.13 files are plain HDF5 (see the docs for
+# the track format in SMA-COMPASS). Shapes are the same in both, except that v0.12
+# stores 1D arrays as (1, N).
 COMPASS_LAYOUTS = {
     # TODO(0.12 removal): drop once the archive has been regenerated as 0.13.
     (0, 12): {
@@ -109,50 +109,22 @@ COMPASS_LAYOUTS = {
     },
 }
 
-# Groups that a 0.13 writer marks with `complete = 1` once it has finished them, which
-# is how a file left behind by an export that failed partway through is caught.
+# Groups in v0.13 files that get marked with `complete = 1` once written, which lets us
+# catch files where the export failed partway through.
 COMPASS_COMPLETE_GROUPS = {(0, 13): ("meta", "calibration", "flags")}
 
-# COMPASS keys that only ever appeared in the pre-0.12 schema. TODO(0.12 removal)
-COMPASS_LEGACY_KEYS = ("reBandpassArr", "imBandpassArr", "staticFlagArr")
-
-# Stand-in bandpass solution used where COMPASS has none for a baseline, which flags the
-# record outright. A module-level constant so that applying it costs nothing per record.
+# Placeholder bandpass solution for baselines that COMPASS has no solution for, which
+# flags the whole record.
 _BAD_BP_SOLN = {"cal_soln": 1.0, "weight_soln": 0.0, "flag_soln": True}
-
-
-def _dep_warning(kwargs: dict, version: str = "3.4"):
-    """
-    Warn about keywords that no longer do anything.
-
-    Parameters
-    ----------
-    kwargs : dict
-        Dictionary with keywords and values to check.
-    version: str
-        Version that will remove the keyword(s).
-
-    Raises
-    ------
-    DeprecationWarning
-        If value is not None.
-    """
-    for key, value in kwargs.items():
-        if value is not None:
-            warnings.warn(
-                f"The {key} keyword is deprecated and has no effect, and will be "
-                f"removed in version {version}.",
-                DeprecationWarning,
-            )
 
 
 class MirCompassError(Exception):
     """
-    Class for errors when reading a COMPASS solution file.
+    Class for errors when reading COMPASS solutions.
 
-    Raised when a COMPASS-derived bandpass/flagging solution file cannot be interpreted
-    -- either because it declares a format version this reader does not support, or
-    because it is missing datasets the reader requires.
+    This class is used to raise an error when reading in a COMPASS solution file,
+    typically due to either a version mismatch or because the file in question is
+    missing key fields that are required for assembling the solution within MirParser.
     """
 
     def __init__(
@@ -178,7 +150,7 @@ class MirPackdataError(Exception):
         super().__init__(message)
 
 
-#: Gunn multiplier (harmonic) of each SMA receiver, keyed on its MIR receiver code.
+#: Gunn multiplier (harmonic) of each SMA receiver
 MIR_RX_HARMONIC = {"230": 2, "240": 3, "345": 3, "400": 4}
 
 
@@ -209,6 +181,8 @@ class MirParser:
         load_auto=False,
         load_cross=False,
         load_raw=False,
+        flag_bad_records=True,
+        fix_int_dict=False,
     ) -> MirParser:
         """
         Initialize a MirParser object.
@@ -248,9 +222,17 @@ class MirParser:
         load_auto : bool
             Flag to load auto-correlations into memory. Default is False.
         load_cross : bool
-            Flag to load visibilities into memory. Default is False.
+            Flag to load cross-correlations into memory. Default is False.
         load_raw : bool
             Flag to load raw data into memory. Default is False.
+        flag_bad_records : bool
+            Evaluate extra flagging parameters (including shadowing, time-ordering, and
+            baseline length) which denote potentially bad data or otherwise metadata
+            that will cause UVData.check to fail. Default is True.
+        fix_int_dict : bool
+            If set to True, scan the integration headers at read-in and repair where
+            necessary. Default is False, generally not needed (unless a prior read
+            failed with a MirPackdataError).
         """
         self.in_data = MirInData()
         self.bl_data = MirBlData()
@@ -294,8 +276,8 @@ class MirParser:
         # multiplied against the system temperatures in order to produce values in units
         # of Jy (technically this is the SEFD, which when multiplied against correlator
         # coefficients produces visibilities in units of Jy). Default is 130.0, which
-        # is the estimated value for SMA. `read_compass_solns` sets it to the value the
-        # COMPASS solutions were derived with, where the file records one.
+        # is the estimated value for SMA. Note that this value is overwritten by
+        # `read_compass_solns` to whatever the COMPASS solutions were derived with.
         self.jypk = 130.0
 
         # On init, if a filepath is provided, then fill in the object
@@ -312,6 +294,8 @@ class MirParser:
                 load_auto=load_auto,
                 load_cross=load_cross,
                 load_raw=load_raw,
+                flag_bad_records=flag_bad_records,
+                fix_int_dict=fix_int_dict,
             )
 
     def _load_test_data(self, **kwargs) -> MirParser:
@@ -324,8 +308,8 @@ class MirParser:
         """
         # TODO: Not sure this should stay here. It introduces a run-time dependency
         # on pooch
-        # maybe the same thing could be achieved with astropy's downloading funtions,
-        # but then you'd have the same data cached in two different places...
+        # GKK: Keeping this here primarily as it's been very helpful in testing, but
+        # it's utility may be coming to an end now that the module is becoming mature.
         from ..datasets import fetch_data
 
         self.__init__(fetch_data("sma_mir"), **kwargs)
@@ -419,7 +403,7 @@ class MirParser:
                 # If both are NoneType, we actually have nothing to do here
                 pass
             elif item == "_compass_cal":
-                # Arrays derived from the solutions (see `_set_compass_cal`)
+                # Check that arrays from the solns match
                 if (this_attr.keys() != other_attr.keys()) or not all(
                     np.array_equal(this_attr[key], other_attr[key]) for key in this_attr
                 ):
@@ -735,77 +719,24 @@ class MirParser:
             for key in inhid_map:
                 int_dict[inhid_map[key]] = new_dict[key]
 
-    def fix_int_headers(self, data_type=None):
-        """
-        Repair the recorded position of each integration within the data file.
-
-        The metadata tables record where each integration's block of packed data begins
-        and how long it is. On a small number of data sets those values disagree with
-        what the data file itself reports, which makes reads either fail outright or
-        hand back the wrong records. This method rescans the file, takes the positions
-        it finds there as the truth, and rewrites the recorded values to match.
-
-        This is normally unnecessary -- `load_data` performs the same repair on its own
-        when it detects the problem. It exists as a separate call for the cases where
-        that automatic path is not available, most notably `stream_integrations`, which
-        cannot repair anything part way through without changing the answer for records
-        it has already handed out.
-
-        Note that any data already loaded is left untouched, and should be re-read
-        afterwards, since it may have been drawn from the wrong part of the file.
-
-        Parameters
-        ----------
-        data_type : str
-            Which data to repair, either "cross" (cross-correlations) or "auto"
-            (auto-correlations). Default is to repair both, skipping the
-            auto-correlations if the data set has none.
-
-        Raises
-        ------
-        ValueError
-            If `data_type` is not "cross", "auto", or None, or if "auto" is requested
-            for a data set that has no auto-correlations.
-        MirPackdataError
-            If the file is corrupted badly enough that the positions cannot be
-            recovered from it, e.g. a record of negative length.
-        """
-        if data_type is None:
-            type_list = ["cross"] + (["auto"] if self._has_auto else [])
-        elif data_type not in ["cross", "auto"]:
-            raise ValueError(
-                'Argument for data_type not recognized, must be "cross" or "auto".'
-            )
-        elif data_type == "auto" and not self._has_auto:
-            raise ValueError("This object has no auto-correlation data.")
-        else:
-            type_list = [data_type]
-
-        for dtype in type_list:
-            self._fix_int_dict(dtype)
-
-        # The record positions just moved, so anything derived from them has to be
-        # rebuilt before the next read consults it.
-        self._update_filter(update_data=False)
-
     @staticmethod
     def _coalesce_ranges(offsets, lengths, max_gap=None, max_bytes=None) -> list:
         """
-        Merge byte ranges that sit close together on disk into single reads.
+        Merge nearby byte ranges into single reads.
 
         Note that this is an internal helper function which is not meant for general
-        use. A scattered read is dominated by per-read latency rather than by bandwidth,
-        so two ranges separated by a small gap are cheaper to fetch as one read.
+        use. Scattered reads are dominated by latency (rather than bandwidth), so ranges
+        separated by a small gap are cheaper to grab in a single read.
 
         Parameters
         ----------
         offsets : ndarray of int
-            Start of each range, in bytes from the beginning of the file.
+            Start of each range, in bytes, from the beginning of the file.
         lengths : ndarray of int
             Length of each range, in bytes.
         max_gap : int
             Largest gap, in bytes, worth reading through rather than issuing a second
-            read for. Default is `SCATTER_READ_GAP`.
+            read. Default is `SCATTER_READ_GAP`.
         max_bytes : int
             Largest read to build by merging for a single thread/scattered read.
             Default is `SCATTER_READ_MAX`.
@@ -813,7 +744,7 @@ class MirParser:
         Returns
         -------
         reads : list of tuple
-            One entry per read to issue, each a tuple of the read's start offset, its
+            One entry per read to issue, each a tuple of the read's start offset,
             length, and the list of indices into `offsets` that it covers.
         """
         max_gap = SCATTER_READ_GAP if max_gap is None else max_gap
@@ -847,8 +778,8 @@ class MirParser:
         Compare integration headers against the object's indexing information.
 
         Note that this is an internal helper function which is not meant for general
-        use. This verifies that integration record headers (ahead of packdata in the has
-        the integration number and size that it should.
+        use. This verifies that integration record headers (ahead of packdata in the
+        file) match the integration number and size that it should.
 
         Parameters
         ----------
@@ -890,7 +821,8 @@ class MirParser:
             if raise_err:
                 raise MirPackdataError(
                     "File indexing information differs from that found in in "
-                    f"file_dict. Cannot read in {data_type} data."
+                    f"file_dict. Cannot read in {data_type} data. Reading the data set "
+                    "again with `fix_int_dict=True` may correct this."
                 )
             elif raise_err is None:
                 warnings.warn(
@@ -914,12 +846,11 @@ class MirParser:
         headers,
     ):
         """
-        Issue one read and put each range it covers where it belongs.
+        Conduct a single scattered read.
 
         Note that this is an internal helper function which is not meant for general
-        use. Runs on a worker thread, which is safe because the ranges within a read are
-        disjoint and each one lands in its own slice of an already-allocated buffer --
-        nothing here resizes or reallocates.
+        use. Runs on a worker thread, reading in a block and putting it into a packdata
+        memory block.
 
         Parameters
         ----------
@@ -927,12 +858,14 @@ class MirParser:
             One entry from `_coalesce_ranges`: start offset, length, and the indices it
             covers.
         fd : int
-            Open file descriptor to read from (where os.pread is available).
+            Open file handle to read from.
         filename : str
-            Name of the file, used for error messages and to read from where os.pread
-            is not available (i.e., on Windows).
+            Name of the file, used for error messages (and to read from where os.pread
+            is not available, i.e., on Windows).
         offsets, lengths : list of int
-            Start and length of every range, in bytes.
+            Start of each range, in bytes.
+        lengths : list of int
+            Length of each range, in bytes.
         owners : list of tuple
             For each range, the integration it belongs to and its row within that
             integration's buffer, or -1 for the integration header.
@@ -944,7 +877,7 @@ class MirParser:
         Raises
         ------
         MirPackdataError
-            If the read comes up short, which means the file is truncated.
+            If the read exceeds the file bounds, indicating the file is truncated.
         """
         start, size, members = read
         if hasattr(os, "pread"):
@@ -956,12 +889,12 @@ class MirParser:
                 buf = data_file.read(size)
         if len(buf) != size:
             raise MirPackdataError(
-                f"Read past the end of {filename}; the file appears truncated."
+                f"Read past the end of {filename}; the file appears truncated. Reading "
+                "the data set again with `fix_int_dict=True` may correct this."
             )
 
-        # Wrap the buffer once and work in bytes from there. Slicing the bytes object
-        # directly would copy each range an extra time, and building a typed array per
-        # record costs more than the copy itself when there are thousands of them.
+        # Wrap the buffer once as bytes -- slicing the bytes object directly makes an
+        # extra copy, and making a new array per record is slow with thousands of them.
         src = np.frombuffer(buf, dtype=np.uint8)
         itemsize = data_dtype.itemsize
 
@@ -984,23 +917,18 @@ class MirParser:
         Read only the selected spectral records, using many reads at once.
 
         Note that this is an internal helper function which is not meant for general
-        use. This function will performed a "scattered" read, which allows for multiple
+        use. This function will perform a "scattered" read, which allows for multiple
         threads to pull in data from disk in parallel rather than running single
-        threaded in serial. This is particularly advantageous for partial reads, where
-        the file can be read in larger blocks rather than reading in the whole
-        integration record.
+        threaded in serial. This is particularly beneficial for partial reads, where
+        the file can be read in blocks rather than in the whole integrations.
 
-        Unlike `_read_packdata`, this returbs _only_ the selected records in a compacted
-        format, so the the returned index arrays is provided to extract out the
-        appropriate range of data/channels for a given spectral record.
 
         Parameters
         ----------
         data_type : str
             Type of data to read, either "cross" or "auto".
         inhid_groups : dict
-            Mapping of integration header key to the index positions of the records
-            selected within it, as returned by `MirMetaData.group_by`.
+            Mapping of integration header key to the index positions of the records.
         recpos_start : ndarray of int
             Start position of every record within its integration (in units of the data
             dtype, NOT bytes).
@@ -1008,9 +936,10 @@ class MirParser:
             End position of every record within its integration (in units of the data
             dtype, NOT bytes).
         raise_err : bool
-            Whether an inconsistency between the file headers and the object's indexing
-            information should raise (True), warn (None, the default), or pass silently
-            (False).
+            By default, the method will raise a warning if something is internally
+            inconsistent with the headers in the file, which can happen if the data
+            are corrupted in some way. Setting this to True will cause an error to be
+            raised instead, and setting to False will cause no message to be raised.
 
         Returns
         -------
@@ -1043,10 +972,8 @@ class MirParser:
             int_dict = fdict["int_dict"]
             filename = os.path.join(filepath, fdict["filetype"])
 
-            # Work out every byte range we need, tagging each with what it belongs to so
-            # that the results can be put back where they go. The integration header
-            # pops off alongside the records so that it can be checked against what is
-            # inside of int_dict.
+            # Get the byte ranges needed for each integration. The integration header
+            # gets read in as well, so that it can be checked against int_dict.
             offsets, lengths, owners = [], [], []
             for inhid, idx_arr in inhid_groups.items():
                 if inhid not in int_dict:
@@ -1079,8 +1006,8 @@ class MirParser:
 
             fd = os.open(filename, os.O_RDONLY)
             try:
-                # Bound up front rather than closed over, so that nothing here depends
-                # on the state of the enclosing loop when a worker actually runs.
+                # Use partial here (rather than a closure) so that the workers don't
+                # depend on loop variables that may have changed by the time they run.
                 run = partial(
                     self._pread_scatter,
                     fd=fd,
@@ -1098,7 +1025,7 @@ class MirParser:
                     with ThreadPoolExecutor(
                         max_workers=min(SCATTER_READ_THREADS, len(reads))
                     ) as pool:
-                        # list() so that a failure in any read surfaces here.
+                        # list() to surface any failures in the threads
                         list(pool.map(run, reads))
                 else:
                     for read in reads:
@@ -1258,35 +1185,15 @@ class MirParser:
                         )
                     )
 
-            has_inhid = any("inhid" in item for item in hdr_fmt)
-            has_rs = any("record_size" in item for item in hdr_fmt)
-
-            # Skip the checks if there's nothing we need to check
-            if has_inhid or has_rs:
-                good_check = True
-                # Otherwise, zip through and check all items.
-                for inhid, (packdata, _, _) in int_data_dict.items():
-                    if inhid in int_dict:
-                        idict = int_dict[inhid]
-
-                        # There is very little to check in the packdata records, so make
-                        # sure this entry has the inhid and size we expect.
-                        if has_inhid and (idict["inhid"] != packdata["inhid"]):
-                            good_check = False
-                        if has_rs and (idict["record_size"] != packdata["record_size"]):
-                            good_check = False
-
-                if not good_check:
-                    if raise_err:
-                        raise MirPackdataError(
-                            "File indexing information differs from that found in in "
-                            f"file_dict. Cannot read in {data_type} data."
-                        )
-                    elif raise_err is None:
-                        warnings.warn(
-                            "File indexing information differs from that found in in "
-                            f"file_dict. The {data_type} data may be corrupted."
-                        )
+            # There is very little to check in the packdata records, so make sure each
+            # entry has the inhid and expected size.
+            MirParser._check_packdata_headers(
+                {inhid: packdata for inhid, (packdata, _, _) in int_data_dict.items()},
+                int_dict,
+                hdr_fmt,
+                data_type,
+                raise_err,
+            )
         if key_check != 0:
             if raise_err:
                 raise ValueError("inhid_arr contains keys not found in file_dict.")
@@ -1459,26 +1366,22 @@ class MirParser:
         hid_arr,
         sidx_arr,
         eidx_arr,
-        norm_arr=None,
-        wt_arr=None,
-        all_flag_arr=None,
-        chan_avg_arr=None,
-        chan_shift_arr=None,
-        chan_frac_arr=None,
+        *,
+        norm_arr,
+        wt_arr,
+        all_flag_arr,
+        chan_avg_arr,
+        chan_shift_arr,
+        chan_frac_arr,
         compass_cal=None,
     ) -> dict:
         """
         Unpack commonly-scaled records from a packdata block into visibilities.
 
         Note that this is an internal helper function which is not meant for general
-        use. This does what `_convert_raw_to_vis` does, but in a single pass over the
-        packed block and straight into one set of per-integration buffers, rather than
-        allocating three arrays per spectral record. The per-record entries handed back
-        are views onto those buffers.
-
-        The Tsys normalization and the phase from any change in w-projection are folded
-        in when supplied. Any calibration is applied next, followed by any shift in
-        frequency and spectral averaging.
+        use. This does what `_convert_raw_to_vis` does, but in a single pass, with
+        system temperature scaling, channel averaging, calibration/flagging, and
+        doppler correction applied in one pass.
 
         Parameters
         ----------
@@ -1487,75 +1390,53 @@ class MirParser:
         hid_arr : ndarray of int
             Header keys ("sphid") of the records to unpack, used as the dict keys.
         sidx_arr : ndarray of int
-            Starting index (common exponent index) of each record within `packdata`.
+            Starting index (common exp component) of each record within `packdata`.
         eidx_arr : ndarray of int
             End index of each record within `packdata`.
         norm_arr: ndarray of complex128
-            Per-record normalization for the data, of shape (Nrec, 2): the value for
-            the first channel, and the step from one channel to the next. Default is
-            None, which applies no normalization (aside from the common exponent).
+            Per-record normalization for the data, of shape (Nrec, 2). The last axis
+            elements correspond to the "common" and delta per-channel components,
+            respectively.
         wt_arr : ndarray of float32
-            Per-record weights. Default is None, which fills in the weights with a
-            value of unity (1.0).
+            Per-spectrum weights.
         all_flag_arr : ndarray of bool
-            Records to flag in their entirety. Default is None, which applies no
-            flagging to the spectral records.
+            Records that are flagged in entirety.
         chan_avg_arr : ndarray of int
-            Number of channels to average together for each record. Default is None,
-            which applies no averaging.
+            Number of channels to average together for each spectral record.
         chan_shift_arr : ndarray of int
-            Whole number of channels to shift each record by (rounded up), applied
-            before averaging. Required if supplying `chan_avg_arr`.
+            Whole number of channels to shift each record by (truncated/rounded down),
+            applied before averaging.
         chan_frac_arr : ndarray of float
             Further fraction of a channel to shift each record by, in the range [0, 1),
-            interpolated via cubic convolution. Required if supplying `chan_avg_arr`.
+            interpolated via cubic convolution.
         compass_cal : dict
             COMPASS solutions to apply to the unpacked records before any shift or
-            averaging, in the format of `_compass_cal` (see `_set_compass_cal`). Default
-            is None, which applies no calibration.
+            averaging. Default is None, which applies no calibration.
 
         Returns
         -------
         vis_dict : dict
-            A dictionary in the format of `vis_data`, with keys of sphid matched to
-            dicts with items "data", "flags", and "weights".
+            A dictionary in the format of `vis_data`, where the keys are matched to
+            individual values of sphid in `sp_data`, and each entry contains a dict
+            with two items: "data", an array of np.complex64 containing the
+            visibilities, and "flags", an array of bool containing the per-channel
+            flags of the spectrum.
         """
         # Make sure packdata is native type, since numba will otherwise balk
         if not packdata.dtype.isnative:
             packdata = packdata.astype(packdata.dtype.newbyteorder("="))
 
+        # Back out the number of channels for each record.
         nchan_arr = (eidx_arr - sidx_arr - 1) // 2
-        # Any shift and averaging is done as the records are unpacked, if there is
-        # anything to do (in which case the output holds the averaged channels).
-        regrid_args = {}
-        out_nchan = nchan_arr
-        if chan_avg_arr is not None and (
-            np.any(chan_avg_arr != 1)
-            or np.any(chan_shift_arr != 0)
-            or np.any(chan_frac_arr != 0)
-        ):
-            regrid_args = {
-                "chan_shift": chan_shift_arr,
-                "chan_frac": chan_frac_arr,
-                "chan_avg": chan_avg_arr,
-            }
-            out_nchan = nchan_arr // chan_avg_arr
-        # Exclusive prefix sum -- where each record *starts* in the output. Spelled
-        # this way rather than with np.cumulative_sum, which needs numpy 2.0.
+        # Back out the number of output channels
+        out_nchan = nchan_arr // chan_avg_arr
+        # Figure out how the output spectra are strided in the output array
         out_off = np.cumsum(out_nchan) - out_nchan
 
         ntot = int(out_nchan.sum())
         data_out = np.empty(ntot, dtype=np.complex64)
         flag_out = np.empty(ntot, dtype=bool)
         wt_out = np.empty(ntot, dtype=np.float32)
-
-        # With no normalization supplied, unity stands in -- multiplying by float32 one
-        # is exact, so that path reproduces `_convert_raw_to_vis` bit for bit.
-        if norm_arr is None:
-            norm_arr = np.ones((len(nchan_arr), 2), dtype=np.complex128)
-            wt_arr = np.ones(len(nchan_arr), dtype=np.float32)
-        if all_flag_arr is None:
-            all_flag_arr = np.zeros(len(nchan_arr), dtype=bool)
 
         mir_numba.unpack_scaled(
             packdata,
@@ -1568,10 +1449,13 @@ class MirParser:
             data_out,
             flag_out,
             wt_out,
+            chan_shift_arr,
+            chan_frac_arr,
+            chan_avg_arr,
             **({} if compass_cal is None else compass_cal),
-            **regrid_args,
         )
 
+        # Return the unpacked data as a dict w/ sphid as key and data/flags/weights.
         return {
             hid: {
                 "data": data_out[off : off + nch],
@@ -1587,18 +1471,19 @@ class MirParser:
         Unpack un-scaled (float) records from a packdata block.
 
         Note that this is an internal helper function which is not meant for general
-        use. Used for the auto-correlations, whose values are recorded as floats
-        (without a shared exponent). Data are flagged with NaNs, with weights given
-        a standard value.
+        use. Used for the auto-correlations, whose values are recorded as floats.
+        Data are flagged with NaNs, with weights given a standard value.
 
         Parameters
         ----------
         packdata : ndarray of float32
-            Packed data block for a single integration.
+            Packed data for a single integration.
         hid_arr : ndarray of int
             Header keys ("achid") of the records to unpack, used as the dict keys.
-        sidx_arr, eidx_arr : ndarray of int
-            Start and end index of each record within `packdata`.
+        sidx_arr : ndarray of int
+            Start index of each spectral record within `packdata`.
+        eidx_arr : ndarray of int
+            End index of each spectral record within `packdata`.
 
         Returns
         -------
@@ -1610,8 +1495,8 @@ class MirParser:
             packdata = packdata.astype(packdata.dtype.newbyteorder("="))
 
         nchan_arr = eidx_arr - sidx_arr
-        # Exclusive prefix sum -- where each record *starts* in the output. Spelled
-        # this way rather than with np.cumulative_sum, which needs numpy 2.0.
+        # Starting position of each record in the output (np.cumulative_sum would be
+        # cleaner here, but requires numpy 2.0).
         out_off = np.cumsum(nchan_arr) - nchan_arr
 
         ntot = int(nchan_arr.sum())
@@ -1635,22 +1520,23 @@ class MirParser:
     @classmethod
     def _copy_scaled_inplace(cls, data_dict, packdata, sidx_arr, eidx_arr):
         """
-        Replace raw record views with writable views onto one copied block.
+        Copy raw records into a single writable block.
 
         Note that this is an internal helper function which is not meant for general
-        use. This function will force a copy of the raw data so as to allow the
-        underlying data to be manipulated (particularly if the data is read in by
-        something like mmap).
+        use. This function copies raw data so as to allow the underlying data to be
+        manipulated (particularly if the data is read-only).
 
         Parameters
         ----------
         data_dict : dict
-            A dictionary in the format of `raw_data`, with items "scale_fac" and "data".
+            A dict in the format of `raw_data`, with items "scale_fac" and "data".
             Modified in place.
         packdata : ndarray of int16
             Packed data block for a single integration.
-        sidx_arr, eidx_arr : ndarray of int
-            Start and end index of each spectral record within `packdata`.
+        sidx_arr : ndarray of int
+            Start index of each spectral record within `packdata`.
+        eidx_arr : ndarray of int
+            End index of each spectral record within `packdata`.
         """
         nvals_arr = eidx_arr - sidx_arr
         # Note the byte-order check -- the kernel cannot take big-endian data
@@ -1666,7 +1552,7 @@ class MirParser:
                 idict["data"] = rec[1:]
             return
 
-        # Exclusive prefix sum, as in the unpacking helpers above.
+        # Starting position of each record in the output
         out_off = np.cumsum(nvals_arr) - nvals_arr
         data_out = np.empty(int(nvals_arr.sum()), dtype=packdata.dtype)
         mir_numba.copy_records(packdata, sidx_arr, nvals_arr, out_off, data_out)
@@ -1767,52 +1653,51 @@ class MirParser:
         all_flag_arr=None,
     ) -> dict:
         """
-        Turn one integration's packed data into a dict of spectral records.
+        Convert packdata into a dict of spectral records.
 
         Note that this is an internal helper function, not meant to be called by users.
-        It carries the per-integration half of `_read_data`, which is shared with
-        `stream_integrations` -- the two differ only in how much packed data they hold
-        at once, not in how a given integration is unpacked. Every argument is already
-        narrowed to this one integration, so that nothing here needs to know how the
-        records were selected or where they sat in the metadata tables.
+        It is used to convert packed data of a single integration into a dict that
+        contains the auto/cross-correlation spectra, with various calibration/shifting/
+        averaging applied as directed.
 
         Parameters
         ----------
         packdata : ndarray
-            Packed data for this integration, already viewed as the data dtype.
+            Packed data for this integration.
         common_scale : bool
             Whether the records carry a shared scale factor, i.e. are packed integers
             (the crosses) rather than floats (the autos).
         hid_arr : ndarray of int
-            Header keys of the records in this integration.
+            Header keys (sphid) of the records for this integration.
         sidx_arr : ndarray of int
             Start positions for each spectral record within `packdata`.
         eidx_arr : ndarray of int
             End positions for each spectral record within `packdata`.
         chavg_arr : ndarray of int
-            Channel averaging factor of each record.
+            Channel averaging factor of each spectral record.
         chan_shift_arr : ndarray of int
-            Whole number of channels to shift each record by before any averaging.
+            Whole number of channels to shift each spectrum by (before averaging).
         chan_frac_arr : ndarray of float
-            Further fraction of a channel to shift each record by.
+            Further fraction of a channel to shift each spectrum by.
         chavg_call : callable
             Channel averaging routine to use, called as `chavg_call(dict, chavg_arr)`.
         scale_data : bool
-            If True, return scaled visibilities, otherwise return the packed records.
+            If True, return scaled visibilities, otherwise return the "raw" records.
         compass_cal : dict or None
-            COMPASS bandpass and flags to apply, in the format of `_compass_cal` (see
-            `_set_compass_cal`). If None, no calibration is applied.
+            COMPASS bandpass and flags to apply. Default is None, in which case no
+            calibration is applied.
         norm_arr : ndarray or None
-            Per-spectral record normalization (tsys and/or the phase ramp from a change
-            in w) for the records in this integration, of shape (Nrec, 2) (see
-            `_unpack_scaled`). If None, no normalization is applied.
+            Per-spectral record normalization (e.g., systemps and/or the phase ramp
+            from a change in baselines) for the records in this integration, of shape
+            (Nrec, 2). The two elemnts along the last axis correspond to the "common"
+            component and the gradient per-channel (e.g., the phase ramp from a change
+            in baselines). If None, no normalization is applied. Defaults to None.
         wt_arr : ndarray or None
             Weights for each spectral record. If None, a value of 1.0 is assumed.
         all_flag_arr : ndarray or None
-            Flags all channels in a spectral record, nominally due to a bad system
-            temperature scaling. If None, no additional flagging is applied. Note that
-            flagged records will ignore the values provided for `wt_arr` and the
-            amplitude of `norm_arr` (with 1.0 used as the default value for the former).
+            Flags all channels in a spectral record. Note that flagged records will
+            ignore the values provided for `wt_arr` and the amplitude of `norm_arr`.
+            If None, no additional flagging is applied. Default is None.
 
         Returns
         -------
@@ -1822,7 +1707,7 @@ class MirParser:
         no_chavg = np.all(chavg_arr == 1)
 
         if common_scale and scale_data:
-            # Calibration, shift and averaging are all handled during the unpacking.
+            # Calibration, shift and averaging, all in one super-kernel!
             data_dict = self._unpack_scaled(
                 packdata,
                 hid_arr,
@@ -1849,8 +1734,8 @@ class MirParser:
                 # Force the copy in case of a read-only memory map
                 self._copy_scaled_inplace(data_dict, packdata, sidx_arr, eidx_arr)
             if np.any(chan_shift_arr != 0) or np.any(chan_frac_arr != 0):
-                # Shift ahead of any averaging. Note the fraction of a channel is always
-                # less than one, so the kernel adds nothing to the whole channel shift.
+                # Shift before averaging. Since frac is always < 1, the whole channel
+                # shift from _generate_chanshift_kernel is always 0 (hence the _).
                 shift_tuple_list = []
                 for shift, frac in zip(chan_shift_arr, chan_frac_arr, strict=True):
                     _, kern_size, kern = self._generate_chanshift_kernel(
@@ -1867,257 +1752,28 @@ class MirParser:
 
         return data_dict
 
-    def _read_data(
-        self,
-        data_type=None,
-        *,
-        scale_data=True,
-        scatter_read=True,
-        apply_cal=None,
-        apply_tsys=False,
-        use_mmap=None,
-        read_only=None,
-    ) -> dict:
-        """
-        Read "sch_read" mir file into a list of ndarrays.
-
-        Parameters
-        ----------
-        data_type : str
-            Type of data to read, must either be "cross" (cross-correlations) or "auto"
-            (auto-correlations).
-        scale_data : bool
-            If set to True and data are stored in a "commonly scaled"/compact format (as
-            the visibilities typically are), return a dictionary containing the data in
-            a scaled/floating point format. If set to False, will return a dictionary
-            containing the data read in the compact format. Default is True. This
-            argument is ignored if the data are not scaled.
-        scatter_read : bool
-            If set to True, performs a "scattered" read where multiple blocks of data
-            are read in parallel and reassembled, If False, data are read in serial
-            (with `np.fromfile`). Default is True, which is typically faster by a factor
-            of several (or more).
-        apply_cal : bool
-            If True, COMPASS-based bandpass and flags solutions will be applied upon
-            reading in of data. By default, the solutions will be applied if they have
-            been previously loaded into the object.
-        apply_tsys : bool
-            If True, fold the Tsys normalization into the unpacking pass, which costs
-            nothing beyond generating the values. Only possible when handing back
-            unpacked cross spectra. Default False.
-        use_mmap : bool
-            Deprecated and ignored, will be removed in version 3.4.
-        read_only : bool
-            Deprecated and ignored, will be removed in version 3.4.
-
-        Returns
-        -------
-        data_dict : dict
-            A dictionary, whose keys are matched to individual header keys -- if
-            `data_type="auto"`, then values of achid in `ac_data` are used; if
-            `data_type="cross"`, then  values of sphid in `sp_data`, are used. Matched
-            to each of these keys is a dict with two items. If the data are "compressed"
-            (like is typical for visibilities) and `scale_data=True`,  then a "raw data"
-            dict is passed, with keys "scale_fac", an np.int16 which describes the
-            common exponent for the spectrum, and "data", an array of typically np.int16
-            (of length equal to twice that found in "nch" for the corresponding metadata
-            container (n.b, the maximum negative integer value, -32768 for int16,
-            aren't possible with the compression scheme used for MIR, so this value is
-            used to mark flags). Otherwise this dict contains three keys: "data", an
-            array of np.complex64 containing the visibilities, "flags", an array of bool
-            containing the per-channel flags of the spectrum, and "weights", which
-            contains the per-channel weights for the spectrum (all of length equal to
-            `"nch"` in the relevant metadata container).
-        """
-        _dep_warning({"use_mmap": use_mmap, "read_only": read_only}, "3.4")
-
-        if data_type not in ["auto", "cross"]:
-            raise ValueError(
-                'Argument for data_type not recognized, must be "cross" or "auto".'
-            )
-        if apply_cal:
-            if not self._has_compass_soln:
-                raise ValueError("Cannot apply calibration if no tables loaded.")
-            if not scale_data:
-                raise ValueError("Cannot return raw data if setting apply_cal=True")
-        elif apply_cal is None and scale_data:
-            apply_cal = self._has_compass_soln
-
-        if data_type == "cross":
-            if scale_data:
-                chavg_call = partial(self._rechunk_data, inplace=True)
-            else:
-                chavg_call = partial(self._rechunk_raw, inplace=True, return_vis=False)
-            recpos_dict = self.sp_data._recpos_dict
-            metadata_attr = self.sp_data
-        else:
-            chavg_call = partial(self._rechunk_data, inplace=True)
-            recpos_dict = self.ac_data._recpos_dict
-            metadata_attr = self.ac_data
-
-        hid_arr = metadata_attr.get_header_keys(use_mask=False)
-        full_sidx_arr = recpos_dict["start_idx"]
-        full_eidx_arr = recpos_dict["end_idx"]
-
-        def _do_read(inhid_groups, raise_err):
-            if scatter_read:
-                # Scatter read the records, and return a compacted array of values
-                return self._scatter_read_packdata(
-                    data_type,
-                    inhid_groups,
-                    full_sidx_arr,
-                    full_eidx_arr,
-                    raise_err=raise_err,
-                )
-            return (
-                self._read_packdata(
-                    file_dict=self._file_dict,
-                    inhid_arr=self.in_data["inhid"],
-                    data_type=data_type,
-                    raise_err=raise_err,
-                ),
-                None,
-            )
-
-        inhid_groups = metadata_attr.group_by(
-            "inhid", index=np.where(metadata_attr._mask)[0], return_index=True
-        )
-        try:
-            # Begin the process of reading the data in, stuffing the "packdata" arrays
-            # (to be converted into "raw" data) into the dict below.
-            packdata_dict, index_dict = _do_read(inhid_groups, True)
-        except MirPackdataError:
-            # Catch an error that indicates that the metadata inside the vis file does
-            # not match that in _file_dict, and attempt to fix the problem.
-            warnings.warn(
-                "Values in int_dict do not match that recorded inside the "
-                f"file for {data_type} data. Attempting to fix this automatically."
-            )
-            self._fix_int_dict(data_type)
-            self._update_filter(update_data=False)
-            # The filter just moved, so the grouping has to be rebuilt before retrying.
-            inhid_groups = metadata_attr.group_by(
-                "inhid", index=np.where(metadata_attr._mask)[0], return_index=True
-            )
-            packdata_dict, index_dict = _do_read(inhid_groups, None)
-
-        norm_arr = wt_arr = all_flag_arr = None
-        sub_norm_arr = sub_wt_arr = sub_flag_arr = None
-        compass_cal = sub_compass_cal = None
-        if (data_type == "cross") and scale_data:
-            norm_arr, wt_arr, all_flag_arr = self._get_unpack_norm(apply_tsys)
-            if apply_tsys:
-                self._tsys_applied = True
-            if apply_cal:
-                compass_cal = self._compass_cal
-
-        # With the packdata in hand, start parsing the individual spectral records.
-        data_dict = {}
-        for inhid, idx_arr in inhid_groups.items():
-            # Pop here lets us delete this at the end (and hopefully let garbage
-            # collection do it's job correctly).
-            packdata, data_dtype, common_scale = packdata_dict.pop(inhid)
-            if index_dict is None:
-                # Note the view: the packed block is stored as raw bytes, and the
-                # record positions are in units of the data dtype rather than of bytes.
-                packdata = packdata["packdata"].view(data_dtype)
-                sidx_arr = full_sidx_arr[idx_arr]
-                eidx_arr = full_eidx_arr[idx_arr]
-            else:
-                # The scatter read hands back a buffer holding only what was selected,
-                # so positions are relative to that rather than to the record on disk.
-                sidx_arr, eidx_arr = index_dict.pop(inhid)
-
-            if norm_arr is not None:
-                sub_norm_arr = norm_arr[idx_arr]
-                sub_wt_arr = wt_arr[idx_arr]
-                sub_flag_arr = all_flag_arr[idx_arr]
-            if compass_cal is not None:
-                # Pick out the per-record entries for this integration.
-                sub_compass_cal = dict(compass_cal)
-                for key in ["bp_idx", "flag_bytes"]:
-                    if compass_cal[key] is not None:
-                        sub_compass_cal[key] = compass_cal[key][idx_arr]
-
-            data_dict.update(
-                self._unpack_integration(
-                    packdata,
-                    common_scale=common_scale,
-                    hid_arr=hid_arr[idx_arr],
-                    sidx_arr=sidx_arr,
-                    eidx_arr=eidx_arr,
-                    chavg_arr=recpos_dict["chan_avg"][idx_arr],
-                    chavg_call=chavg_call,
-                    scale_data=scale_data,
-                    compass_cal=sub_compass_cal,
-                    norm_arr=sub_norm_arr,
-                    wt_arr=sub_wt_arr,
-                    all_flag_arr=sub_flag_arr,
-                    chan_shift_arr=recpos_dict["chan_shift"][idx_arr],
-                    chan_frac_arr=recpos_dict["chan_frac"][idx_arr],
-                )
-            )
-
-            # Do the del here to break the reference to the "old" data so that
-            # subsequent assignments don't cause issues for raw_dict.
-            del packdata
-
-        # Figure out which results we need to pass back
-        return data_dict
-
-    def stream_integrations(
-        self,
-        data_type="cross",
-        *,
-        batch=STREAM_BATCH_SIZE,
-        scale_data=True,
-        apply_tsys=True,
-        apply_cal=None,
+    def _iter_integrations(
+        self, data_type, *, batch, scale_data, apply_tsys, apply_cal, scatter_read=True
     ):
         """
-        Read the selected data one integration at a time.
+        Read and unpack the selected data, one integration at a time.
 
-        Yields the same spectral records that `load_data` would put into `vis_data` or
-        `raw_data`, but an integration at a time, so as to support reading in a large
-        data set without loading everything into memory first.
-
-        Records are yielded in ascending integration order, and within an integration
-        in ascending header-key order, which is the same order `load_data` would have
-        produced them in.
+        Note that this is an internal helper function which is not meant for general
+        use. It does the work of both `_read_data` and `stream_integrations`, which
+        differ only in how many integrations they process at a time.
 
         Parameters
         ----------
-        data_type : str
-            Type of data to read, either "cross" (default) or "auto".
-        batch : int
-            Number of integrations to read from disk at once. This sets the peak memory
-            of the read, and exists because reading a single integration at a time
-            leaves the scatter read with too few byte ranges to keep the storage busy.
-            Default is `STREAM_BATCH_SIZE`.
-        scale_data : bool
-            If True (default), return calibrated visibilities, matching what
-            `load_data` puts in `vis_data`. If False, return the packed "raw" records
-            instead, matching `load_data(load_raw=True)` and `raw_data`.
-        apply_tsys : bool
-            If True (default), scale visibilities by the tsys-derived forward gain.
-            Only meaningful when `scale_data=True`.
-        apply_cal : bool
-            If True, apply COMPASS bandpass and flags. Default is to apply them if
-            solutions have been read in, matching `load_data`.
+        batch : int or None
+            Number of integrations to read from disk at once, or None to read all of
+            them in a single pass.
 
         Yields
         ------
         inhid : int
-            Header key of the integration these records belong to.
+            Integration header key for the record.
         data_dict : dict
-            Spectral records for that integration, keyed on header key, in the same
-            format as `vis_data` (or `raw_data` when `scale_data=False`).
-
-        Raises
-        ------
-        ValueError
-            If `data_type` is not "cross" or "auto", or if `apply_cal` is requested
-            without COMPASS solutions loaded or alongside `scale_data=False`.
+            Spectral records for that integration.
         """
         if data_type not in ["auto", "cross"]:
             raise ValueError(
@@ -2142,18 +1798,17 @@ class MirParser:
             metadata_attr = self.ac_data
 
         recpos_dict = metadata_attr._recpos_dict
+        hid_arr = metadata_attr.get_header_keys(use_mask=False)
         full_sidx_arr = recpos_dict["start_idx"]
         full_eidx_arr = recpos_dict["end_idx"]
-
         inhid_groups = metadata_attr.group_by(
             "inhid", index=np.where(metadata_attr._mask)[0], return_index=True
         )
 
+        # Set up some variables
         norm_arr = wt_arr = all_flag_arr = None
         sub_norm_arr = sub_wt_arr = sub_flag_arr = None
         compass_cal = sub_compass_cal = None
-        hid_arr = metadata_attr.get_header_keys(use_mask=False)
-
         if (data_type == "cross") and scale_data:
             norm_arr, wt_arr, all_flag_arr = self._get_unpack_norm(apply_tsys)
             if apply_tsys:
@@ -2162,25 +1817,40 @@ class MirParser:
                 compass_cal = self._compass_cal
 
         keys = list(inhid_groups)
-        for start in range(0, len(keys), batch):
-            sub = {key: inhid_groups[key] for key in keys[start : start + batch]}
-            try:
+        for start in [0] if batch is None else range(0, len(keys), batch):
+            sub = {key: inhid_groups[key] for key in keys[start:][:batch]}
+            # Begin the process of reading the data in, stuffing the "packdata" arrays
+            # (to be converted into "raw" data) into the dict below.
+            index_dict = None
+            if scatter_read:
+                # Scatter read the records, and return a compacted array of values
                 packdata_dict, index_dict = self._scatter_read_packdata(
                     data_type, sub, full_sidx_arr, full_eidx_arr, raise_err=True
                 )
-            except MirPackdataError as err:
-                # `_read_data` repairs this in place and re-reads, but that cannot be
-                # done part way through a stream without changing the answer for
-                # records already handed out, so point at the path that does repair it.
-                raise MirPackdataError(
-                    "Values in int_dict do not match that recorded inside the file for "
-                    f"{data_type} data, which cannot be repaired mid-stream. Call "
-                    "`fix_int_headers` to correct them, then stream again."
-                ) from err
+            else:
+                packdata_dict = self._read_packdata(
+                    file_dict=self._file_dict,
+                    inhid_arr=self.in_data["inhid"],
+                    data_type=data_type,
+                    raise_err=True,
+                )
 
+            # Now parse the individual spectral records.
             for inhid, idx_arr in sub.items():
-                packdata, _, common_scale = packdata_dict.pop(inhid)
-                sidx_arr, eidx_arr = index_dict.pop(inhid)
+                # Pop here lets us delete this at the end (and hopefully let garbage
+                # collection do it's job correctly).
+                packdata, data_dtype, common_scale = packdata_dict.pop(inhid)
+                if index_dict is None:
+                    # Packed data are stored as raw bytes, but the record positions
+                    # are in units of the data dtype, hence the view here.
+                    packdata = packdata["packdata"].view(data_dtype)
+                    sidx_arr = full_sidx_arr[idx_arr]
+                    eidx_arr = full_eidx_arr[idx_arr]
+                else:
+                    # The scatter read only returns the selected records, so positions
+                    # are relative to that buffer (rather than the file).
+                    sidx_arr, eidx_arr = index_dict.pop(inhid)
+
                 if norm_arr is not None:
                     sub_norm_arr = norm_arr[idx_arr]
                     sub_wt_arr = wt_arr[idx_arr]
@@ -2208,28 +1878,103 @@ class MirParser:
                     chan_shift_arr=recpos_dict["chan_shift"][idx_arr],
                     chan_frac_arr=recpos_dict["chan_frac"][idx_arr],
                 )
+                # Do the del here to break the reference to the "old" data so that
+                # subsequent assignments don't cause issues for raw_dict.
                 del packdata
 
                 yield inhid, data_dict
 
-    def stream_records(self, data_type="cross", **kwargs):
+    def _read_data(
+        self,
+        data_type=None,
+        *,
+        scale_data=True,
+        scatter_read=True,
+        apply_cal=None,
+        apply_tsys=False,
+    ) -> dict:
         """
-        Read the selected data one spectral record at a time.
-
-        Thin wrapper around `stream_integrations` for callers that would rather see a
-        flat sequence of records than a sequence of integrations.
+        Read "sch_read" mir file into a list of ndarrays.
 
         Parameters
         ----------
         data_type : str
-            Type of data to read, either "cross" (default) or "auto".
-        batch : int
-            Number of integrations to read from disk at once. This sets the peak memory
-            of the read, and exists because reading a single integration at a time
-            leaves the scatter read with too few byte ranges to keep the storage busy.
-            Default is `STREAM_BATCH_SIZE`.
+            Type of data to read, must either be "cross" or "auto".
         scale_data : bool
-            If True (default), return calibrated visibilities, matching what
+            If set to True and data are stored with a common scale-factor, a dictionary
+            containing the data in scaled/floating point format is returned. If set to
+            False, a dictionary containing the data read in the compact format is
+            returned. Default is True.
+        scatter_read : bool
+            If set to True, performs a "scattered" read, where multiple blocks of data
+            are read in parallel and reassembled, If False, data are read in serial.
+            Default is True, which is typically faster by a factor of several.
+        apply_cal : bool
+            If True, COMPASS-based bandpass and flags solutions will be applied upon
+            reading in of data. By default, solutions will be applied if they have been
+            loaded into the object.
+        apply_tsys : bool
+            If True, system temperature scaling will be applied on read. Only possible
+            when handing back unpacked cross spectra. Default False.
+
+        Returns
+        -------
+        data_dict : dict
+            A dictionary, whose keys are matched to individual header keys -- if
+            `data_type="auto"`, then values of achid in `ac_data` are used; if
+            `data_type="cross"`, then  values of sphid in `sp_data`, are used. Matched
+            to each of these keys is a dict with two items. If the data are "compressed"
+            (like is typical for visibilities) and `scale_data=True`,  then a "raw data"
+            dict is passed, with keys "scale_fac", an np.int16 which describes the
+            common exponent for the spectrum, and "data", an array of typically np.int16
+            (of length equal to twice that found in "nch" for the corresponding metadata
+            container (n.b, the maximum negative integer value, -32768 for int16,
+            aren't possible with the compression scheme used for MIR, so this value is
+            used to mark flags). Otherwise this dict contains three keys: "data", an
+            array of np.complex64 containing the visibilities, "flags", an array of bool
+            containing the per-channel flags of the spectrum, and "weights", which
+            contains the per-channel weights for the spectrum (all of length equal to
+            `"nch"` in the relevant metadata container).
+        """
+        data_dict = {}
+        for _, int_dict in self._iter_integrations(
+            data_type,
+            batch=None,
+            scale_data=scale_data,
+            apply_tsys=apply_tsys,
+            apply_cal=apply_cal,
+            scatter_read=scatter_read,
+        ):
+            data_dict.update(int_dict)
+        return data_dict
+
+    def stream_integrations(
+        self,
+        data_type="cross",
+        *,
+        batch=STREAM_BATCH_SIZE,
+        scale_data=True,
+        apply_tsys=True,
+        apply_cal=None,
+    ):
+        """
+        Read the selected data one integration at a time.
+
+        Yields spectral records on a per-integration basis, in the same format that
+        `load_data` would put into `vis_data` or `raw_data`, so as to support
+        reading in a large data set without loading everything into memory first.
+        Records are yielded in sequential integration order, in the same order that
+        they would nominally appear if `load_data` produced them.
+
+        Parameters
+        ----------
+        data_type : str
+            Type of data to read, either "cross" or "auto". Default is "cross"
+        batch : int
+            Number of integrations to read from disk at once, which effectively sets
+            the peak memory on read. Default is `STREAM_BATCH_SIZE`.
+        scale_data : bool
+            If True (default), return scaled (in Jy units) visibilities, matching what
             `load_data` puts in `vis_data`. If False, return the packed "raw" records
             instead, matching `load_data(load_raw=True)` and `raw_data`.
         apply_tsys : bool
@@ -2241,13 +1986,26 @@ class MirParser:
 
         Yields
         ------
-        header_key : int
-            Header key of the spectral record (sphid for cross, achid for auto).
-        record : dict
-            The spectral record itself, in the same format as an entry of `vis_data`.
+        inhid : int
+            Integration header key for the record.
+        data_dict : dict
+            Spectral records for that integration, in the same format as `vis_data`
+            (or `raw_data` when `scale_data=False`).
+
+        Raises
+        ------
+        ValueError
+            If `data_type` is not "cross" or "auto", or if `apply_cal` is requested but
+            no COMPASS solution is loaded, or if `apply_cal` is requested alongside
+            `scale_data=False`.
         """
-        for _, data_dict in self.stream_integrations(data_type, **kwargs):
-            yield from data_dict.items()
+        yield from self._iter_integrations(
+            data_type,
+            batch=batch,
+            scale_data=scale_data,
+            apply_tsys=apply_tsys,
+            apply_cal=apply_cal,
+        )
 
     def _write_cross_data(self, filepath=None, *, append_data=False, raise_err=True):
         """
@@ -2401,39 +2159,37 @@ class MirParser:
         Calculate the per-spectral-record Tsys normalization.
 
         Note that this is an internal helper function which is not meant for general
-        use. Pulls the per-record scale factors out of `apply_tsys` so that they can
-        either be applied to already-loaded data or folded into `_read_data` (rather
-        than applying them on a second pass). Values are returned in single precision,
-        since that's the same precision as the the underlying visibilities.
+        use. Derives per-record scale factors for the visibilities.
 
         Parameters
         ----------
         invert : bool
-            If True, return the values needed to undo a previous application.
+            If True, return the values needed to undo a previous application of the
+            system temperature (Tsys) normalization.
         use_cont_det : bool
-            If True, derive system temperatures from the continuum detector data. If
-            False, use the spectral Tsys data. Default is to use the value recorded in
-            the `_tsys_use_cont_det` attribute.
+            If True, fuse value from the continuum detectors. If False (and available),
+            use the spectral Tsys data. Default is to use the value recorded in the
+            `_tsys_use_cont_det` attribute.
 
         Returns
         -------
         norm_arr : ndarray of float32
-            Multiplicative normalization for the visibilities of each record.
+            Normalization for the visibilities.
         wt_arr : ndarray of float32
-            Multiplicative normalization for the weights of each record.
+            Weights for each record.
         all_flag_arr : ndarray of bool
-            Records with no usable system temperature, which are flagged in their
-            entirety and left un-normalized. `norm_arr` and `wt_arr` are set to unity
-            for these entries.
+            Array which records whether or not the record has any viable systemp
+            values. If not, such records are generally flagged (and the corresponding
+            entries in `norm_arr` and `wt_arr` are set to 1).
 
         Raises
         ------
         UserWarning
-            If no system temperature is available for a given baseline.
+            If no system temperature data are available for a given baseline.
         """
         if use_cont_det or (use_cont_det is None and self._tsys_use_cont_det):
-            # Map antenna pair + integration + receiver onto a sqrt(tsys) value. The
-            # second receiver's temperatures live under a different field name.
+            # Map antenna pair + integration + receiver onto a sqrt(tsys) value. Note
+            # that the second rx systemps are under a different field name.
             tsys_dict = {
                 (idx, jdx, 0): tsys**0.5 if (tsys > 0 and tsys < 1e5) else 0.0
                 for idx, jdx, tsys in zip(
@@ -2449,8 +2205,7 @@ class MirParser:
                 }
             )
 
-            # One SEFD per baseline record. This loop is over bl_data rather than
-            # sp_data, which is smaller by the number of spectral windows.
+            # Generate one SEFD per blhid when using the cont dets.
             bl_keys = self.bl_data[
                 ("blhid", "inhid", "iant1", "ant1rx", "iant2", "ant2rx")
             ]
@@ -2471,7 +2226,7 @@ class MirParser:
             if invert:
                 np.reciprocal(bl_norm, where=(bl_norm != 0), out=bl_norm)
 
-            # Line the per-baseline values up with the spectral records.
+            # Line the blhids with sphids (and visa versa)
             blhid_map = {
                 key: idx for idx, key in enumerate(self.bl_data.get_header_keys())
             }
@@ -2483,6 +2238,8 @@ class MirParser:
             n_sample = np.abs(self.sp_data["fres"] * 1e6) * (
                 self.in_data.get_value("rinteg", header_key=self.sp_data["inhid"])
             )
+
+            # Suppress numpy warnings here.
             with np.errstate(divide="ignore", invalid="ignore"):
                 if invert:
                     temp_wt = np.reciprocal(2.0 * np.square(temp_norm) * n_sample)
@@ -2524,8 +2281,7 @@ class MirParser:
 
             temp_flag = temp_norm == 0.0
 
-        # Records with no usable Tsys are left alone rather than scaled by zero, which
-        # is what `apply_tsys` does when it finds one -- it sets the flags and moves on.
+        # Don't scale records with no usable systemps (they get flagged instead).
         temp_norm = np.where(temp_flag, 1.0, temp_norm).astype(np.float32)
         temp_wt = np.where(temp_flag, 1.0, temp_wt).astype(np.float32)
 
@@ -2546,20 +2302,16 @@ class MirParser:
         Calculate the per-spectral-record phase ramp from a change in w.
 
         Note that this is an internal helper function which is not meant for general
-        use. MIR runs the other way round from pyuvdata (both in its uvws and in the
-        sign of its phases), so a change in w of `delta_w` (as recorded in `bl_data`)
-        moves the phase of a channel at frequency nu by -2 * pi * delta_w * nu / c.
+        use.
 
         Parameters
         ----------
         delta_w : ndarray of float
-            Change in w (meters) for every row of `bl_data` (masked or not), for when
-            the one wanted isn't the total recorded there (e.g., just the part from the
-            latest antenna position update). Default is `bl_data["delta_w"]`.
+            Change in w (meters) for every row of `bl_data` (masked or not). Default is
+            `MirParser.bl_data["delta_w"]`.
         native : bool
-            If True, calculate the ramp at the resolution of the records on disk (i.e.,
-            prior to any channel averaging), as the unpacking kernel needs. Default is
-            False, which uses the current resolution.
+            If True, calculate the ramp at the resolution of the records on disk.
+            Default is False, which uses the current (rechunked) resolution in memory.
 
         Returns
         -------
@@ -2581,7 +2333,8 @@ class MirParser:
         fres = fres.astype(np.float64) * (1e6 / chan_avg)  # MHz -> Hz
         nch = nch * chan_avg
 
-        # Channel frequencies as Mir.read assigns them (see the note there about fsky)
+        # Channel frequencies, calculated the same way as Mir.read (see the note there
+        # about fsky)
         rate = (-2.0 * np.pi / const.c.to_value("m/s")) * delta_w
         freq0 = (fsky * 1e9) - (np.sign(fres) * 139648.4375) + (fres * (0.5 - nch / 2))
         return np.stack([rate * freq0, rate * fres], axis=1)
@@ -2603,8 +2356,7 @@ class MirParser:
         Returns
         -------
         norm_arr : ndarray of complex128
-            Normalization for every row of `sp_data`, of shape (Nrec, 2). None if
-            there is nothing to apply (along with the other two outputs).
+            Normalization for every row of `sp_data`, of shape (Nrec, 2).
         wt_arr : ndarray of float32
             Normalization for the weights of every row of `sp_data`.
         all_flag_arr : ndarray of bool
@@ -2613,8 +2365,6 @@ class MirParser:
         pha_arr = self._get_delta_w_phase(native=True)
         vis_fac = self.sp_data.get_value("vis_fac", use_mask=False)
         has_fac = np.any(vis_fac)
-        if not (apply_tsys or has_fac) and pha_arr is None:
-            return None, None, None
 
         if apply_tsys:
             tsys_arr, wt_arr, all_flag_arr = self._get_tsys_norm()
@@ -2622,11 +2372,12 @@ class MirParser:
             tsys_arr = wt_arr = np.ones(self.sp_data._size, dtype=np.float32)
             all_flag_arr = np.zeros(self.sp_data._size, dtype=bool)
 
-        # Note the phases only cover the selected rows, the rest only the full table
+        # Note that the phases only cover the selected rows, everything else covers the
+        # full table.
         norm_arr = np.ones((self.sp_data._size, 2), dtype=np.complex128)
         norm_arr[:, 0] = tsys_arr
         if has_fac:
-            # A factor of zero is a spare value never filled, rather than a real factor
+            # Zero means the (formerly spare) field was never filled, so no correction
             norm_arr[:, 0] *= np.where(vis_fac == 0, 1, vis_fac)
         if pha_arr is not None:
             norm_arr[self.sp_data._mask] *= np.exp(1j * pha_arr)
@@ -2637,12 +2388,10 @@ class MirParser:
         """
         Replace the system temperatures based on array-median values.
 
-        In some instances, the measured system temperatures of certain antennas are
-        unreliable. To correct for this, the system temperatures of the given antennas
-        are replaced with those derived from the array median on a per-integration,
-        per-receiver basis. For the moment, these corrections are only applied to the
-        values stored in the continuum detectors (within the "tsys" and "tsys_rx2"
-        fields of `eng_data`), with a value of 0.0 indicating no valid measurement.
+        In some cases, the system temperatures of certain antennas are unreliable. To
+        fix this, the system temperatures of the given antenna(s) is replaced by the
+        median of those that remain on a per-integration, per-receiver basis. For the
+        moment, these corrections are only applied to the continuum detectors values.
 
         Parameters
         ----------
@@ -2655,13 +2404,12 @@ class MirParser:
             Range of valid system temperature values, which is used to screen values in
             calculating the median. Units are in K (DSB Tsys), default is 25-2500 K.
         use_mask : bool
-            If set to True, only records within the current selection count toward the
-            median or are replaced. Default is True.
+            If set to True, only currently selected records are used with the median or
+            are replaced. Default is True.
         """
         reapply = self._tsys_applied and self.vis_data is not None
 
-        # Loaded data are normalized w/ the values in eng_data, so undo that first, or a
-        # later apply_tsys(invert=True) wouldn't get back the correlation coefficients.
+        # Loaded data are normalized w/ eng_data values, so undo that first if needed.
         if reapply:
             self.apply_tsys(invert=True)
 
@@ -2704,23 +2452,22 @@ class MirParser:
         """
         Apply Tsys calibration to the visibilities.
 
-        SMA MIR data are recorded as correlation coefficients. This allows one to apply
-        system temperature information to the data to get values in units of Jy.
+        MIR data are recorded as correlation coefficients. This method applies system
+        temperature and forward-gain information to get values in units of Jy.
 
         Parameters
         ----------
         invert : bool
-            If set to True, this will effectively undo the Tsys correction that has
-            been applied. Default is False (convert uncalibrated visibilities to units
-            of Jy).
+            If set to True, this will undo the Tsys correction that has been applied.
+            Default is False (convert uncalibrated visibilities to units of Jy).
         force : bool
-            Normally the method will check if tsys has already been applied (or not
-            applied yet, if `invert=True`), and will throw an error if that is the case.
-            If set to True, this check will be bypassed. Default is False.
+            Normally the method will check whether tsys has been applied, and throw an
+            an error if applied or not applied as expected. If set to True, this check
+            will be bypassed. Default is False.
         use_cont_det : bool
-            If set to True, use the continuum tsys data for calculating system
-            temperatures. If set to False, the spectral tsys data will be applied if
-            available. Default is True.
+            If set to True, use the continuum-detected based system temperatures. If set
+            to False, the spectral tsys data will be applied if available. Default is
+            True.
 
         Raises
         ------
@@ -2750,9 +2497,7 @@ class MirParser:
             invert=invert, use_cont_det=use_cont_det
         )
 
-        # `_get_tsys_norm` hands back one entry per row of the full table, so that the
-        # read path can index it with the same row numbers it uses for everything else.
-        # Here the records in hand are the selected ones, so narrow it down to those.
+        # Scale each spectral record by the norm and weight values, flagging as needed.
         mask_idx = np.nonzero(self.sp_data._mask)[0]
         for sphid, norm_val, wt_val, all_flag in zip(
             self.sp_data["sphid"],
@@ -2799,14 +2544,9 @@ class MirParser:
         Update the antenna positions, along with the uvw coordinates and visibilities.
 
         This is the counterpart to `UVData.update_antenna_positions` with
-        `delta_antpos=True`. The change in each antenna's position is rotated into the
-        apparent frame of each integration and added to the uvws in `bl_data`, and the
-        change in w is accumulated in `bl_data["delta_w"]`, whose phase is applied to
-        the visibilities: those in `vis_data` if they are loaded, and those unpacked
-        afterwards (`stream_integrations` included). Note that `raw_data` are never
-        changed, staying as they are on disk (`delta_w` being written alongside them),
-        while data written from `vis_data` carry the change, and so are written with a
-        `delta_w` of zero.
+        `delta_antpos=True`, added to provide support for updating the antenna positions
+        within the MirParser module itself. Values are stored within the `antpos_data`
+        attribute, with deltas carried by `bl_data["delta_w"]` (in meters).
 
         Parameters
         ----------
@@ -2855,7 +2595,7 @@ class MirParser:
             ["ara", "adec", "lst"], header_key=inhid, return_tuples=False
         )
 
-        # pyuvdata's uvws run from antenna 1 to antenna 2, MIR's the other way round.
+        # pyuvdata uses ant1-ant2, whereas MIR's the other way round, so flip the uvws.
         # Note MIR stores positions in rotated ECEF, calc_uvw wants them in ECEF.
         delta_uvw = -utils.phasing.calc_uvw(
             app_ra=app_ra,
@@ -2875,15 +2615,14 @@ class MirParser:
             old_val = self.bl_data.get_value(field, use_mask=False)
             self.bl_data.set_value(field, old_val + delta_uvw[:, idx], use_mask=False)
 
-        # Accumulated, since the phase it carries is relative to the data on disk
+        # Add to the existing value, since delta_w is relative to the data on disk
         old_val = self.bl_data.get_value("delta_w", use_mask=False)
         self.bl_data.set_value("delta_w", old_val + delta_uvw[:, 2], use_mask=False)
 
         if self.vis_data is None or np.all(delta_uvw[:, 2] == 0.0):
             return
 
-        # Loaded visibilities take the change in place, at their current resolution.
-        # Note that they already carry any earlier change, so only this one is applied.
+        # Build any w-proj phase ramps that we need to apply across the data.
         pha_arr = self._get_delta_w_phase(delta_uvw[:, 2])
         for sphid, (pha0, step) in zip(self.sp_data["sphid"], pha_arr, strict=True):
             if pha0 == 0.0 and step == 0.0:
@@ -3060,7 +2799,13 @@ class MirParser:
         DeprecationWarning
             If `use_mmap` or `read_only` is set.
         """
-        _dep_warning({"use_mmap": use_mmap, "read_only": read_only}, "3.4")
+        for key, value in {"use_mmap": use_mmap, "read_only": read_only}.items():
+            if value is not None:
+                warnings.warn(
+                    f"The {key} keyword is deprecated and has no effect, and will be "
+                    "removed in version 3.4.",
+                    DeprecationWarning,
+                )
 
         # Figure out what exactly we're going to load here.
         if load_cross is None:
@@ -3094,11 +2839,12 @@ class MirParser:
             # If we need to apply tsys, do that now.
             if apply_tsys:
                 self.apply_tsys()
-            # Raw data are as on disk, so they still need any factor recorded for them
-            # and the phase from any change in w
+            # Raw data are as on disk, so they still a correction factor applied.
             for sphid, fac in zip(sphid_arr, self.sp_data["vis_fac"], strict=True):
                 if fac != 0:
                     self.vis_data[sphid]["data"] *= fac
+
+            # Finally, if there were any phase changes due to w, apply them now.
             pha_arr = self._get_delta_w_phase()
             if pha_arr is not None:
                 for sphid, (pha0, step) in zip(sphid_arr, pha_arr, strict=True):
@@ -3139,10 +2885,7 @@ class MirParser:
 
         # Finally, if we didn't downselect or convert, load the data from disk now.
         if load_cross:
-            # Since we're loading in "fresh" data, mark that tsys has not yet been
-            # applied (otherwise apply_tsys can thrown an error). Note this has to
-            # happen before the read, which sets the flag itself if it folds the
-            # normalization into the unpacking pass.
+            # Since we're loading in "fresh" data, tsys not yet been applied.
             self._tsys_applied = False
             data_dict = self._read_data(
                 "cross", scale_data=load_vis, apply_tsys=bool(apply_tsys and load_vis)
@@ -3457,16 +3200,16 @@ class MirParser:
         bl_imports = ["irec", "ipol"]
         sp_imports = ["fsky", "gunnLO", "corrLO1", "corrLO2", "fDDS", "fres"]
 
-        # Handle the special case that is the ipol values -- a common error is that they
-        # are all set to 0 when operating in dual-pol mode (when they should be 0 & 1).
+        # Handle the special case that is the ipol values -- a metadata defect is that
+        # they are all set to 0 when operating in dual-pol mode.
         if len(np.unique(bl_data["ipol"])) == 1 and (
             len(self.codes_data["pol"]) == (2 * 4)
         ):
             bl_imports.remove("ipol")
             ac_data["ipol"] = ac_data["antrx"]
 
-        # Map each sp record to its baseline record. Only baselines with the same
-        # receiver on both ends matter here, since there are no cross-hand autos.
+        # Map each sphid to the parent blhid. Note that the sorter here just allows this
+        # to be done efficiently with searchsorted.
         bl_sort = np.argsort(bl_data["blhid"], kind="stable")
         sp_bl_map = bl_sort[
             np.minimum(
@@ -3477,11 +3220,9 @@ class MirParser:
         sp_ok = bl_data["blhid"][sp_bl_map] == sp_data["blhid"]
         bl_same_hand = bl_data["ant1rx"] == bl_data["ant2rx"]
 
-        # Everything but fDDS should be static for a given receiver, sideband and band,
-        # so take the median there (to guard against a bad record), and warn if the
-        # values aren't all close to it. fDDS changes per integration, so take the
-        # median record of each integration instead (the upper of the middle two for
-        # an even count, so that it is always a recorded value).
+        # Everything but fDDS should be static (with time) for a given receiver,
+        # sideband and band, so use the median to guard against bad records. fDDS
+        # changes per integration, so take the median record of each integration.
         static_imports = [field for field in sp_imports if field != "fDDS"]
         varied = set()
         for rx, isb in sorted(set(zip(ac_data["antrx"], ac_data["isb"], strict=True))):
@@ -3489,9 +3230,7 @@ class MirParser:
             bl_mask = bl_same_hand & (bl_data["ant1rx"] == rx) & (bl_data["isb"] == isb)
             sp_mask = sp_ok & bl_mask[sp_bl_map]
 
-            # Autos are good where this receiver has baselines at that inhid. Odds are
-            # that where it doesn't, this is single-rx data, and the second receiver is
-            # basically blank.
+            # Autos are good where this receiver has baselines at that inhid.
             self.ac_data._mask[
                 ac_mask & np.isin(ac_data["inhid"], bl_data["inhid"][bl_mask])
             ] = True
@@ -3508,6 +3247,7 @@ class MirParser:
                 ]:
                     median_val = np.median(vals)
                     if not np.allclose(vals, median_val):
+                        # Record this to raise a flag later if needed.
                         varied.add(field)
                     ac_data[field][ac_idx] = median_val
 
@@ -3546,6 +3286,7 @@ class MirParser:
         load_cross=False,
         load_raw=False,
         flag_bad_records=True,
+        fix_int_dict=False,
     ):
         """
         Read in all files from a mir data set into predefined numpy datatypes.
@@ -3589,8 +3330,13 @@ class MirParser:
         load_raw : bool
             Flag to load raw data into memory. Default is False.
         flag_bad_records : bool
-            By default, records which cause UVData.check to fail are nominally excluded.
-            Note that this only applies if `make_metadata_compliant` is set to True.
+            Evaluate extra flagging parameters (including shadowing, time-ordering, and
+            baseline length) which denote potentially bad data or otherwise metadata
+            that will cause UVData.check to fail. Default is True.
+        fix_int_dict : bool
+            If set to True, scan the integration headers at read-in and repair where
+            necessary. Default is False, generally not needed (unless a prior read
+            failed with a MirPackdataError).
         """
         if make_v3_compliant is not None:
             warnings.warn(
@@ -3618,7 +3364,7 @@ class MirParser:
 
         if make_metadata_compliant is None:
             # Every version gets checked: v0-v2 need metadata plugged in for the
-            # conversion to UVData, v3 needs fDDS filled.
+            # conversion to UVData, v3 needs fDDS.
             make_metadata_compliant = True
 
         if old_vis_format is None:
@@ -3647,9 +3393,8 @@ class MirParser:
 
         filepath = os.path.abspath(filepath)
 
-        # Read the metadata tables concurrently. Each one populates only its own object,
-        # so there is nothing to coordinate. Note the list call helps surface any
-        # exceptions that are thrown (and have it halt the loading process).
+        # Read the metadata tables concurrently via threading. The list call helps
+        # raise any exceptions that occur.
         attr_list = list(self._metadata_attrs.values())
         with ThreadPoolExecutor(max_workers=len(attr_list)) as pool:
             list(pool.map(lambda attr: attr.read(filepath), attr_list))
@@ -3673,9 +3418,8 @@ class MirParser:
                 "common_scale": True,
             }
 
-        # If we need to update metadata for V4 compliance, do that now, since we
-        # fill the acdata struct with fields added in V4. (note this will also fix
-        # fDDS, which is a V4 field that is needed for some elements here).
+        # If we need to update metadata for V4 compliance, do that now. This will also
+        # fix fDDS, which is a V4 field needed for doppler correction.
         if make_metadata_compliant:
             self._make_v4_compliant()
 
@@ -3717,17 +3461,23 @@ class MirParser:
         self.vis_data = self.raw_data = self.auto_data = None
         self._tsys_applied = False
 
+        if fix_int_dict:
+            for data_type in file_dict:
+                self._fix_int_dict(data_type)
+
+        # If desired, flag any shadowed, bad times, or zero-length baselines.
+        if flag_bad_records and make_metadata_compliant:
+            self.flag_bad_records()
+
         # Mask any records that are missing their counterparts in the other files (as
         # happens with a data set that is read while it is still being written), along
         # with those belonging to any bad records.
-        if flag_bad_records and make_metadata_compliant:
-            self.flag_bad_records(update_filter=False)
         self._update_filter()
 
         # If requested, now we load up the visibilities.
         self.load_data(load_cross=load_cross, load_raw=load_raw, load_auto=load_auto)
 
-    def update(self, *, flag_bad_records=True) -> bool:
+    def update(self, *, flag_bad_records=True, fix_int_dict=False) -> bool:
         """
         Refresh the object, reading in records written since it was last read.
 
@@ -3740,6 +3490,10 @@ class MirParser:
         flag_bad_records : bool
             If set to True, run `flag_bad_records` once the records are read. Default
             is True.
+        fix_int_dict : bool
+            If set to True, scan the integration headers at read-in and repair where
+            necessary. Default is False, generally not needed (unless a prior read
+            failed with a MirPackdataError).
 
         Returns
         -------
@@ -3753,14 +3507,15 @@ class MirParser:
             data set, or was read from a file version prior to v4.
         """
         if self._has_auto or not self._has_cross or (len(self._file_dict) != 1):
+            # Note that we may change this in the future for auto support...
             raise ValueError(
                 "update only supports cross-correlation data from a single data set."
             )
         if int(self.codes_data["filever"][0]) < 4:
+            # Really this is meant for _new_ data.
             raise ValueError("update only supports MIR file versions 4 and later.")
 
-        # Read whatever whole records have been added to each file, in the reverse of
-        # the order that the online system writes them.
+        # Load in the new data based on the current size of the existing metadata.
         tail_dict = {}
         for name in ["eng_data", "we_data", "sp_data", "bl_data", "in_data"]:
             attr = self._metadata_attrs[name]
@@ -3768,6 +3523,7 @@ class MirParser:
             tail_dict[name].read(self.filepath, start=attr._size)
 
         if not any(tail._size for tail in tail_dict.values()):
+            # No new records, time to bail!
             return False
 
         # Clear out whatever has been done to the object, as is done with reset.
@@ -3796,13 +3552,19 @@ class MirParser:
                 hdr_fmt=cross_dict["read_hdr_fmt"],
             )
         )
+        # If so desired, fix the integration maps (usually after a dataset failed)
+        if fix_int_dict:
+            self._fix_int_dict("cross")
 
         # Mask any records that are missing their counterparts in the other files,
         # along with those belonging to any bad records.
         if flag_bad_records:
-            self.flag_bad_records(update_filter=False)
+            self.flag_bad_records()
+
+        # Update the filter, drop unlinked records
         self._update_filter()
-        # Match the spectral records up with the solutions.
+
+        # Match the spectral records up with the solutions (if they're loaded).
         if self._has_compass_soln:
             self._set_compass_cal()
 
@@ -4337,7 +4099,7 @@ class MirParser:
                     bad_attr.append(item)
                     if not force:
                         continue
-                # Antenna numbers are physical, so they are never renumbered.
+                # Antenna numbers are physical, so they remain FOREVA!
                 if item != "antpos_data":
                     update_dict.update(other_attr._generate_new_header_keys(this_attr))
 
@@ -4474,7 +4236,7 @@ class MirParser:
         else:
             new_obj.auto_data.update(copy.deepcopy(other_auto))
 
-        # The spectral records have changed, so match them up with the solutions again.
+        # Records have changed, so match them up with the solns again.
         if new_obj._has_compass_soln:
             new_obj._set_compass_cal()
 
@@ -4673,148 +4435,6 @@ class MirParser:
         # Now that we've screened the data that we want, update the object appropriately
         self._update_filter(update_data=update_data)
 
-    @staticmethod
-    def _parse_compass_version(file, filename=None) -> tuple[int] | None:
-        """
-        Read and parse the format version of a COMPASS solution file.
-
-        This is an internal helper function, not designed to be called by users.
-
-        Parameters
-        ----------
-        file : h5py.File
-            Open handle to the COMPASS solution file.
-        filename : str
-            Name of the file, used only in error messages.
-
-        Returns
-        -------
-        version : tuple of int or None
-            The version as a tuple of integers, or None if no version was recorded
-            in the file, which generally means it predates v0.11.
-
-        Raises
-        ------
-        MirCompassError
-            If a "compassVersion" dataset is present but cannot be parsed.
-        """
-        if "compassVersion" not in file:
-            return None
-
-        raw_ver = file["compassVersion"][...]
-        # From 0.13 this is a scalar string (variable-length, so h5py hands back an
-        # object array). 0.12 files are written by MATLAB, which stores char arrays as
-        # uint16 (a (1, N) row vector, hence the flatten). Both sit at the same path so
-        # that the version can be read before knowing which layout the rest follows.
-        if raw_ver.dtype.kind in "OSU":
-            ver_str = np.asarray(raw_ver).ravel()[0]
-            if isinstance(ver_str, bytes):
-                ver_str = ver_str.decode()
-        else:
-            ver_str = "".join(chr(val) for val in np.asarray(raw_ver).ravel())
-
-        ver_str = ver_str.strip().strip("\x00")
-        try:
-            version = tuple(int(item) for item in ver_str.split("."))
-        except ValueError as err:
-            raise MirCompassError(
-                f'Cannot parse the "compassVersion" of COMPASS solution file '
-                f"{filename}: got {ver_str!r}, expected a dot-separated string "
-                'such as "0.12.3" (major/minor/patch).'
-            ) from err
-
-        if len(version) < 2:
-            raise MirCompassError(
-                f'The "compassVersion" of COMPASS solution file {filename} is '
-                f"{ver_str!r}, which does not contain both a major and minor version."
-            )
-
-        return version
-
-    @staticmethod
-    def _check_compass_format(file, filename=None):
-        """
-        Verify that a COMPASS solution file matches a schema this reader supports.
-
-        This is an internal helper function, not designed to be called by users. The
-        COMPASS solution schema has already changed incompatibly once, so this checks
-        both the declared version and the presence of the datasets that are actually
-        needed, in order to fail with something more useful than a bare `KeyError` from
-        h5py that names neither the file nor the expectation.
-
-        Parameters
-        ----------
-        file : h5py.File
-            Open handle to the COMPASS solution file.
-        filename : str
-            Name of the file, used in the error messages.
-
-        Returns
-        -------
-        layout : dict
-            The entry of `COMPASS_LAYOUTS` for the file's format version, giving the
-            path of each dataset to read.
-
-        Raises
-        ------
-        MirCompassError
-            If the file declares an unsupported format version, carries no version at
-            all, was not completely written, or is missing datasets required to read
-            the solutions.
-        """
-        version = MirParser._parse_compass_version(file, filename=filename)
-        supported = ", ".join(
-            f"{maj}.{min_}" for maj, min_ in sorted(COMPASS_SUPPORTED_VERSIONS)
-        )
-
-        if version is None or version[:2] not in COMPASS_SUPPORTED_VERSIONS:
-            # A file with no version at all predates the marker, which puts it well
-            # outside the supported range -- so it is reported the same way, just
-            # without a version to quote back.
-            version_msg = (
-                "contains no compassVersion"
-                if version is None
-                else f"contains version {'.'.join(str(item) for item in version)}"
-            )
-            raise MirCompassError(
-                f"COMPASS solution file {filename} {version_msg}, but this version of "
-                f"pyuvdata supports format version(s) {supported}. Either regenerate "
-                "the solutions with a supported version of COMPASS, or use a version "
-                "of pyuvdata that understands this one."
-            )
-
-        incomplete = [
-            group
-            for group in COMPASS_COMPLETE_GROUPS.get(version[:2], ())
-            if group in file and not file[group].attrs.get("complete", 0)
-        ]
-        if incomplete:
-            raise MirCompassError(
-                f"COMPASS solution file {filename} was not completely written: "
-                f"group(s) {', '.join(incomplete)} are not marked complete, which "
-                "usually means the export failed partway through. Rerun the export to "
-                "regenerate it."
-            )
-
-        layout = COMPASS_LAYOUTS[version[:2]]
-        missing = [key for key in layout.values() if key not in file]
-        if missing:
-            message = (
-                f"COMPASS solution file {filename} is missing required dataset(s): "
-                f"{', '.join(missing)}."
-            )
-            legacy = [key for key in COMPASS_LEGACY_KEYS if key in file]
-            if legacy:
-                message += (
-                    f" It does contain {', '.join(legacy)}, which only appear in the "
-                    "pre-0.12 COMPASS schema, so this looks like a solution file "
-                    "written by an older version of COMPASS. Regenerate the solutions "
-                    f"with a version of COMPASS matching format version(s) {supported}."
-                )
-            raise MirCompassError(message)
-
-        return layout
-
     def _read_compass_solns(self, filename=None) -> dict:
         """
         Read COMPASS-formatted gains and flags.
@@ -4839,9 +4459,8 @@ class MirParser:
         Raises
         ------
         MirCompassError
-            If the file declares a format version this reader does not support, was
-            not completely written, or is missing datasets that are required to read
-            the solutions.
+            If the version of the file is not supported, or if the file is missing
+            either groups or data sets that are required.
         UserWarning
             If the COMPASS solutions do not appear to overlap in time with that in
             the MirParser object.
@@ -4849,14 +4468,11 @@ class MirParser:
         Notes
         -----
         COMPASS is the SMA calibration and reduction pipeline. From format version
-        0.13 it writes its solutions to a plain HDF5 track file,
-        ``<obsID>_compass.h5``, whose layout is set out in SMA-COMPASS's
-        docs/compass_track_format.md. Before that it wrote ``<obsID>_specsoln.mat``, a
-        MATLAB ``-v7.3`` file, which is HDF5 underneath (hence the use of h5py rather
-        than `scipy.io.loadmat` to read it). This method reads the subset of the
-        calibration solutions needed to apply bandpass and flags to visibilities.
+        0.13 it writes its solutions to a plain HDF5 track file, ``<obsID>_compass.h5``.
+        This method reads the subset of the solutions needed to apply bandpass
+        correciton and flags to visibilities.
 
-        Datasets read by this method, by their 0.13 path, with the 0.12 name below:
+        Datasets read by this method, by their (current) 0.13 path:
         ====================== ========================================================
         Dataset                Shape and meaning
         ====================== ========================================================
@@ -4896,20 +4512,7 @@ class MirParser:
         ====================== ========================================================
 
         Also read is the root attribute `jypk`, the forward gain (in Jy/K) that COMPASS
-        scaled the data by before deriving its solutions.
-
-        0.12 records each 1D array as ``(1, N)``, an artefact of MATLAB; the shapes
-        are otherwise the same in both. All three flag arrays are packed
-        least-significant bit first; see the Notes in `read_compass_solns`. Both
-        writers chunk the per-integration flags one integration per chunk, which is
-        what lets them be read an integration at a time below.
-
-        Everything else in the file is consumed elsewhere, chiefly the gain tables,
-        which SMA-COMPASS's ``export_compass_gains.py`` turns into a `UVCal` object.
-
-        An example of the format is the `compass_soln_file` fixture in
-        `test_mir_parser.py`, which builds a minimal but complete solution file in
-        each layout.
+        uses in scaling data.
         """
         # When we read in the COMPASS solutions, we will need to map some per-blhid
         # values to per-sphid values, so create an indexing array that we can do this
@@ -4950,18 +4553,70 @@ class MirParser:
 
         # Both 0.12 (MATLAB v7.3) and 0.13 files are HDF5, so h5py here ftw!
         with h5py.File(filename, "r") as file:
-            # Check the format/version up front, so that any problems get caught
-            # early and reported in terms of what the file actually contains. What
-            # comes back says where each dataset lives in this version's layout.
-            layout = self._check_compass_format(file, filename=filename)
+            # Check the version first, since that tells us where each dataset lives
+            # (see COMPASS_LAYOUTS).
+            if "compassVersion" not in file:
+                raise MirCompassError(
+                    f"compassVersion not found in COMPASS solution file {filename}, "
+                    "unable to determine solutions layout."
+                )
+
+            raw_ver = file["compassVersion"][...]
+            if raw_ver.dtype.kind in "OSU":
+                # From 0.13 this is a scalar string, decode accordingly
+                ver_str = np.asarray(raw_ver).ravel()[0]
+                if isinstance(ver_str, bytes):
+                    ver_str = ver_str.decode()
+            else:
+                # v0.12 are char arrays (vectors).
+                ver_str = "".join(chr(val) for val in np.asarray(raw_ver).ravel())
+
+            ver_str = ver_str.strip().strip("\x00")
+            version = []
+            with contextlib.suppress(ValueError):
+                version = tuple(int(item) for item in ver_str.split("."))
+
+            if len(version) < 2:
+                raise MirCompassError(
+                    f'Cannot parse the "compassVersion" of COMPASS solution file '
+                    f"{filename}: got {ver_str!r}, expected a dot-separated string "
+                    'such as "0.12.3" (major/minor/patch).'
+                )
+
+            if version[:2] not in COMPASS_SUPPORTED_VERSIONS:
+                supported = ", ".join(
+                    f"{maj}.{min_}" for maj, min_ in sorted(COMPASS_SUPPORTED_VERSIONS)
+                )
+
+                raise MirCompassError(
+                    f"COMPASS solution file {filename} contains version {ver_str}, but "
+                    f"this version of pyuvdata supports format version(s) {supported}."
+                )
+
+            incomplete = [
+                group
+                for group in COMPASS_COMPLETE_GROUPS.get(version[:2], ())
+                if group in file and not file[group].attrs.get("complete", 0)
+            ]
+            if incomplete:
+                raise MirCompassError(
+                    f"COMPASS solution file {filename} was not completely written: "
+                    f"group(s) {', '.join(incomplete)} are not marked complete."
+                )
+
+            layout = COMPASS_LAYOUTS[version[:2]]
+            missing = [key for key in layout.values() if key not in file]
+            if missing:
+                raise MirCompassError(
+                    f"COMPASS solution file {filename} is missing required dataset(s): "
+                    f"{', '.join(missing)}."
+                )
 
             # The forward gain the solutions were derived with (None if not recorded)
             compass_soln_dict["jypk"] = file.attrs.get("jypk")
 
-            # First, pull out the bandpass solns, and the associated metadata. Note that
-            # the real/imag values here are split to make it easier for grabbing the
-            # data cleanly w/o worries about endianness/recasting. The 1D arrays are
-            # flattened, since 0.12 records them as (1, N).
+            # First, pull out the bandpass solns, and the associated metadata. The 1D
+            # arrays are flattened, since MATLAB records them as (1, N).
             ant_arr = file[layout["ant"]][...].ravel().astype(int)  # Antenna number
             rx_arr = file[layout["rx"]][...].ravel().astype(int)  # Rx num
             sb_arr = file[layout["sb"]][...].ravel().astype(int)  # Sideband (0=LSB)
@@ -4972,11 +4627,9 @@ class MirParser:
             Nrx = len(rx_arr)
             Nant = len(ant_arr)
             Nwin = len(win_arr)
-            bp_arr = (
-                file[layout["bandpass"]][...]
-                .view(np.complex64)
-                .reshape(Nrx, Nant, Nwin, -1)
-            )  # BP gains (4D array)
+            # BP gains (4D array)
+            bp_shape = (Nrx, Nant, Nwin, -1)
+            bp_arr = file[layout["bandpass"]][...].view(np.complex64).reshape(*bp_shape)
 
             sefd_arr = np.square(file[layout["sefd"]])
 
@@ -5056,7 +4709,7 @@ class MirParser:
             # based on the timestamp of the data in COMPASS vs MIR (via the MJD).
             mjd_compass = file[layout["mjd"]][...].ravel()
             mjd_mir = self.in_data["mjd"]
-            # MIR records TT, which COMPASS converts to UTC at ingest (as the file says)
+            # MIR times are TT, but COMPASS may convert to UTC (if so, the file says so)
             if file.attrs.get("time_scale", "TT") == "UTC":
                 mjd_mir = Time(mjd_mir, format="mjd", scale="tt").utc.mjd
             inhid_arr = self.in_data["inhid"]
@@ -5076,8 +4729,8 @@ class MirParser:
                 index_dict[idx] = None if (len(check) == 0) else inhid_arr[check[0]]
 
             # Pull out some metadata here for parsing the individual solutions. The
-            # per-sphid flags are left on disk, to be read below an integration at a
-            # time, since a long track's run past 10 GB.
+            # per-sphid flags are left on disk and read one integration at a time below,
+            # since for long tracks they can be > 10 GB.
             flags_dset = file[layout["per_int"]]  # Per-sphid flags
             saflags_arr = file[layout["static_ant"]][...]  # "All times" ant flags
             sbflags_arr = file[layout["static_base"]][...]  # "All times" BL flags
@@ -5135,8 +4788,7 @@ class MirParser:
                     # has no flags for this integration. Skip it (on apply, it will
                     # use the wide flags instead).
                     continue
-                # One integration is exactly one chunk on disk, so this only ever
-                # reads (and holds onto) the integrations that are actually matched.
+                # One integration is one chunk on disk, so grab the chunk for this int.
                 int_flags = flags_dset[idx]
                 for jdx, (rx1, rx2) in enumerate(zip(rx1_arr, rx2_arr, strict=True)):
                     for kdx, (a1, a2) in enumerate(zip(a1_arr, a2_arr, strict=True)):
@@ -5175,40 +4827,19 @@ class MirParser:
         Parameters
         ----------
         filename : str
-            Name of the file containing the COMPASS flags and gains solutions: the
-            track file ``<obsID>_compass.h5`` (format 0.13), or the older
-            ``<obsID>_specsoln.mat`` (format 0.12).
+            Name of the file containing the COMPASS flags and gains solutions.
         load_flags : bool
-            If set to True, the COMPASS flags will be read into the MirParser object.
-            Default is True.
+            If set to True, the flags will be read in. Default is True.
         load_bandpass : bool
-            If set to True, the COMPASS bandpass solutions will be read into the
-            MirParser object. Default is True.
+            If set to True, the bandpass solutions will be read in. Default is True.
 
         Raises
         ------
         MirCompassError
-            If the file declares a format version this reader does not support, was
-            not completely written, or is missing datasets that are required to read
-            the solutions.
+            If the format version is not supported by the reader or is incomplete.
         UserWarning
             If the COMPASS solutions do not appear to overlap in time with that in
             the MirParser object.
-
-        Notes
-        -----
-        The flag arrays in the solution file (`flags/per_int`, `flags/static_ant` and
-        `flags/static_base`; `flagArr`, `staticAntFlagArr` and `staticBaseFlagArr` in
-        0.12) are bit-packed into uint8 along the channel axis,
-        **least-significant bit first**: byte ``j`` holds channels ``8*j`` through
-        ``8*j + 7``, with channel ``8*j + k`` in bit ``k`` (value ``2**k``). This is
-        how COMPASS packs them in MATLAB, ``bitset(x, k, flags(:, k:8:end))`` for
-        ``k = 1:8``, and it is why they are unpacked here with
-        ``np.unpackbits(..., bitorder="little")``; numpy's default, "big", would
-        mirror the channels within each byte. Files from before format version 0.12
-        packed the other way round (``2^(8-k)``), but those are refused by the
-        format check, so every file this method accepts is least-significant bit
-        first.
         """
         if filename is None:
             # Handle the no-op and just return here
@@ -5243,21 +4874,12 @@ class MirParser:
         Gather the COMPASS solutions for each spectral record into `_compass_cal`.
 
         Note that this is an internal helper function, not designed to be called by
-        users. This looks up the bandpass solution and the flags (per-integration where
-        COMPASS has them, otherwise those for the baseline over the whole track) that
-        go with each spectral record, selected or not, and gathers them into the arrays
-        taken by `mir_numba.unpack_scaled`, so that reading data only needs to pick out
-        the records read. It is run when solutions are read in (and again when objects
-        are added together).
-
-        `_compass_cal` is set to a dict with keys "bp_idx" (row of the bandpass
-        solutions for each record, -1 if there is no solution), "bp_gain", "bp_weight"
-        and "bp_flags" (the bandpass solutions, of shape (Nsoln, Nchan), or None if
-        there are no bandpass solutions to apply), and "flag_bytes" (the packed flags,
-        one row per record, empty where there are none, or None if there are no flags
-        to apply). The per-record entries are of length equal to all records in
-        `sp_data`, whether selected or not. The keys match the arguments of
-        `mir_numba.unpack_scaled`.
+        users. This looks up the bandpass solution and the flags across the entire
+        track, which are then applied by `mir_numba.unpack_scaled` as data are read in.
+        The `_compass_cal` attribute is set to a dict with keys "bp_idx" (map of
+        order to baseline; -1 if no solution exists), "bp_gain", "bp_weight", and
+        "bp_flags" (gains, weights, and flags respectively, with shape (Nsoln, Nchan),
+        or None if no solns exist), and "flag_bytes" (flags for spectral records).
 
         Raises
         ------
@@ -5273,7 +4895,7 @@ class MirParser:
             * self.sp_data._recpos_dict["chan_avg"]
         )
 
-        # Solutions are keyed on ant1, rx1, ant2, rx2, sideband, and window.
+        # Solns are keyed on ant1, rx1, ant2, rx2, sideband, and window.
         key_list = list(
             zip(
                 *[
@@ -5294,7 +4916,7 @@ class MirParser:
         }
 
         if self._compass_bp_soln is not None:
-            # One row per solution in use, which records then point to.
+            # Build a table of the solutions in use, which the records then index into.
             bp_rows = {}
 
             # key here is ant1, pol1, ant2, pol2, sb, window
@@ -5304,10 +4926,13 @@ class MirParser:
                         # Record dummy position to note this thing needs flagging.
                         bp_rows[key] = len(bp_rows)
                     compass_cal["bp_idx"][idx] = bp_rows[key]
-            # Stack the solutions in use. Note this is done even if there are none,
-            # since records with no solution still need flagging.
+
+            # Stack the solutions in use.  This is done for all baselines (even those
+            # not processed by COMPASS) since data w/ no solution still need flags.
             nsoln = len(bp_rows)
             soln_nch = len(next(iter(self._compass_bp_soln.values()))["cal_soln"])
+
+            # Build BP soln tables
             compass_cal["bp_gain"] = np.zeros((nsoln, soln_nch), dtype=np.complex64)
             compass_cal["bp_weight"] = np.zeros((nsoln, soln_nch), dtype=np.float32)
             compass_cal["bp_flags"] = np.zeros((nsoln, soln_nch), dtype=bool)
@@ -5327,9 +4952,9 @@ class MirParser:
         if not (
             self._compass_sphid_flags is None or self._compass_static_flags is None
         ):
-            # Per-integration flags where COMPASS has them, otherwise the flags for the
-            # baseline over the whole track. If neither is found, the record was not
-            # evaluated by COMPASS, and is left alone (its row left empty).
+            # Use the per-integration flags if COMPASS has them, otherwise use the flags
+            # for the baseline over the whole track. If there are neither, COMPASS
+            # didn't process the record, so leave it be.
             compass_cal["flag_bytes"] = np.zeros(
                 (nrec, np.max(nch_arr) // 8), dtype=np.uint8
             )
@@ -5347,6 +4972,7 @@ class MirParser:
                     )
                 compass_cal["flag_bytes"][idx, : len(rec_flags)] = rec_flags
 
+        # Set the attribute on the object
         self._compass_cal = compass_cal
 
     def _apply_compass_solns(self, vis_data=None):
@@ -5435,9 +5061,8 @@ class MirParser:
                 # Now we'll step through each spectral record that we have to process.
                 # Note that we use unpackbits because MATLAB/HDF5 doesn't seem to have
                 # a way to store single-bit values, and so the data are effectively
-                # compressed into uint8, which can be reinflated via unpackbits. COMPASS
-                # packs the first channel of each byte into the least significant bit,
-                # hence bitorder="little" (see `read_compass_solns`).
+                # compressed into uint8, which can be reinflated via unpackbits. Note
+                # that compass packs first channel -> first bit, hence bitorder="little"
                 try:
                     # If we have a flags entry for this sphid, then go ahead and apply
                     # them to the flags table for that spectral record.
@@ -5848,20 +5473,12 @@ class MirParser:
         """
         Re-doppler the data.
 
-        Note that this function may be moved out into utils module once UVData objects
-        are capable of carrying Doppler tracking-related information.
-
-        Any data already loaded are shifted at their present resolution. The shift is
-        also recorded for data read in from here on, in units of the channels on disk,
-        so that it is applied as those data are read, ahead of any spectral averaging
-        (see `rechunk`). That way, a flagged channel only spreads to its neighbours at
-        the resolution on disk, rather than to whole averaged channels. Shifts are
-        rounded to the nearest whole channel on disk unless that leaves a residual of
-        more than `tol` of a channel at the present resolution, in which case the data
-        are interpolated with the "cubic" kernel as they are read in (and `flag_adj` is
-        taken to be True). Setting `kernel_type="nearest"` always rounds to whole
-        channels -- on disk for data read in later, and at the present resolution for
-        data already loaded.
+        This method is required for SMA data as the array, on occassion, performs
+        Doppler tracking to correct for diurnal and annual drift in relative velocity
+        over the course of a night. As pyuvdata/UVData objects are natively topocentric
+        in frequency, this shifts visibility spectra back into that domain using a
+        combination of shifting and interpolation via cubic convolution (used to avoid
+        channel flags casting power/noise across the spectrum).
 
         Parameters
         ----------
@@ -5882,17 +5499,10 @@ class MirParser:
             ). Nearest neighbor is the fastest, although cubic convolution generally
             provides the best spectral PSF.
         tol : float
-            If the desired frequency shift is close enough to an integer number of
-            channels, then the method will forgo any attempt and interpolation and
-            will simply return the nearest channel desired. The tolerance for choosing
-            this behavior is given by this parameter, in units of number of channels.
-            The default is 1e-3, which means that if the desired shift is within one
-            one-thousandth of an existing channel, the method will (for the frequency
-            window in question) the nearest-neighbor interpolation scheme.
-            Note that channels here are those at the present resolution, while data
-            read in after this call are shifted by whole channels on disk where possible
-            (so with data averaged by more than `0.5 / tol` channels, always). Must be
-            in the range [0, 0.5].
+            If the desired frequency shift is within `tol` of an interger number of
+            channels, the method will revert to using "nearest neighbor" for that
+            spectrum and will forgo any interpolation (used to get sub-channel
+            resolution). Default is 1e-3, units are channels, must be between 0 and 0.5.
         flag_adj : bool
             Option to flag channels adjacent to those that are flagged, the number of
             which depends on the interpolation scheme (1 additional channel with linear
@@ -5909,7 +5519,7 @@ class MirParser:
         ------
         ValueError
             If tol is outside of the range [0, 0.5], or if kernel_type does not match
-            the list of supported values.
+            one of 'nearest', 'linear', or 'cubic'.
         """
         if (tol < 0) or (tol > 0.5):
             raise ValueError("tol must be between 0 and 0.5.")
@@ -5924,7 +5534,7 @@ class MirParser:
             # we want to shift the spectrum back to the listed sky frequency.
             freq_shift = -self.sp_data["fDDS"]
 
-            # Ignore the pseudo-cont values
+            # Ignore the pseudo-cont values (2 GHz blocks don't get really shifted)
             freq_shift[self.sp_data["corrchunk"] == 0] = 0.0
 
             if fix_freq:
@@ -5939,11 +5549,12 @@ class MirParser:
                 rec_dict = self.codes_data["rec"]
                 rec_rxa = rec_rxb = None
 
-                # Figure out which receiver codes are in the dataset
+                # Figure out which receiver codes are in the dataset, starting w/ RxA
                 if rxa_blhid.size > 0:
                     rec_rxa = np.median(
                         self.bl_data.get_value("irec", header_key=rxa_blhid)
                     )
+                # Now move on to RxB
                 if rxb_blhid.size > 0:
                     rec_rxb = np.median(
                         self.bl_data.get_value("irec", header_key=rxb_blhid)
@@ -5963,12 +5574,10 @@ class MirParser:
                     "filever" not in self.codes_data.get_code_names()
                     or self.codes_data["filever"][0] in ("2", "3", "4")
                 ):
-                    # Everyone's off by the common multiplier for RxA
+                    # Everyone's off by the common multiplier for RxA (wheee!)
                     freq_shift *= mult_rxa
                 elif mult_rxb != 0 and mult_rxa != mult_rxb:
                     # The pure-RxB entries are off by the ratio of the gunn multipliers
-                    # Note that if the multipliers are the same or if there are no
-                    # pure-RxB entries (mult_rxb == 0), no adjustment is needed.
                     freq_shift[np.isin(self.sp_data["blhid"], rxb_blhid)] *= (
                         mult_rxa / mult_rxb
                     )
@@ -5978,9 +5587,7 @@ class MirParser:
         # the band requires shifting "down" by a certain number of frequency channels).
         chan_shift_arr = -freq_shift / (self.sp_data["fres"] / 1000)
 
-        # Record the shift for data read in from here on, in units of channels on disk
-        # (i.e., ahead of any averaging), on top of any shift already recorded. Note
-        # that the rounding here matches that of `_generate_chanshift_kernel`.
+        # Record the shift for data read in from here on, in units of native channels.
         rec_idx = np.where(self.sp_data._mask)[0]
         recpos_dict = self.sp_data._recpos_dict
         chan_avg = recpos_dict["chan_avg"][rec_idx]
@@ -5990,6 +5597,8 @@ class MirParser:
             + recpos_dict["chan_frac"][rec_idx]
         )
         use_nearest = kernel_type == "nearest"
+        # Set the whole so that the fractional pieces is to the right, otherwise push
+        # it half a channel to let it round appropriately with a floor operation.
         delta_whole = np.floor(delta_shift + (0.5 if use_nearest else 0.0))
         delta_frac = 0.0 if use_nearest else delta_shift - delta_whole
         if not use_nearest:
@@ -6172,8 +5781,9 @@ class MirParser:
         self.bl_data["w"] = w_vals
         # zero out the delta_w value to avoid carrying over garbage from older files
         self.bl_data["delta_w"] = 0.0
-        # Same for vis_fac, except in v1 files (no "filever"), whose crosses (but not
-        # autos) were recorded w/ an extra factor of sqrt(2) that v2 did away with.
+
+        # For vis_fac, this should be zero _unless_ this is v1 (filever is not set),
+        # which had an extra factor of sqrt(2) applied to the crosses (reasons unknown).
         self.sp_data["vis_fac"] = (
             0 if ("filever" in self.codes_data.get_code_names()) else (0.5**0.5)
         )
@@ -6212,8 +5822,8 @@ class MirParser:
         ):
             # Older versions already warn on their way through _make_v3_compliant
             warnings.warn(
-                "Pre v.4 MIR file format detected, modifying metadata to make it "
-                "minimally compliant for reading in with pyuvdata."
+                "Pre v.4 MIR file format detected, updating metadata to make it "
+                "compliant for reading in with pyuvdata."
             )
 
         self._make_v3_compliant()
@@ -6225,8 +5835,8 @@ class MirParser:
         )
         fdds_data = np.load(fdds_file)
         fdds_mjd, fdds_freqs = fdds_data["mjd_tt"], fdds_data["fdds_ghz"]
-        # The table carries NaN markers in the gaps between archived tracks, so a
-        # NaN here (or from left/right) means there is no DDS record for that time.
+        # The table has NaNs in the gaps between archived tracks, so a NaN here (also
+        # used outside the range of the table) means there's no DDS record at that time.
         fdds_vals = np.interp(
             self.in_data.get_value("mjd", header_key=self.sp_data["inhid"]),
             fdds_mjd,
@@ -6245,8 +5855,8 @@ class MirParser:
             )
             fdds_vals[no_dds] = 0.0
 
-        # v4 files record the RxA DDS-level term for every product except pure-RxB
-        # ones, which are scaled by the ratio of the LO frequencies; do the same.
+        # v4 files record the RxA DDS term for everything except pure-RxB products,
+        # which get scaled by the ratio of the LO frequencies, so do the same here.
         rxa_blhid = self.bl_data.get_value(
             "blhid", where=(("ant1rx", "eq", 0), ("ant2rx", "eq", 0))
         )
@@ -6332,105 +5942,81 @@ class MirParser:
 
         if len(bad_blhid) != 0:
             bad_sphid = self.sp_data.get_header_keys(where=("blhid", "eq", bad_blhid))
-            # Bitwise OR the 15th bit (shadowed antenna bit) for bad baseline records
-            new_flags = self.sp_data.get_value("flags", header_key=bad_sphid) | 32768
-            self.sp_data.set_value("flags", new_flags, header_key=bad_sphid)
+
+            # Bitwise OR bit 17 (SFLAG_SHADOWING online) for bad baseline records
+            self.sp_data.set_value(
+                "flags",
+                self.sp_data.get_value("flags", header_key=bad_sphid) | 131072,
+                header_key=bad_sphid,
+            )
             warnings.warn(
                 f"{len(bad_sphid)} of {len(self.sp_data)} spectral "
                 "records flagged due to Subaru shadowing."
             )
 
-    def flag_time_order(self, time_limit=1e-6, *, update_filter=True) -> bool:
+    def flag_time_order(self, time_limit=1e-6):
         """
         Flag data that is not time-ordered.
 
         Parameters
         ----------
         time_limit : float
-            Minimum step in time between one integration and the next, in days.
-            Differences smaller then this result in those integrations being flagged.
-            Default is 1e-6.
-        update_filter : bool
-            If set to True, update the masks to drop records that are completely flagged
-            If set to False, flags are not propagated (note that this may cause
-            inconsistencies in the data active in the object).  Default is True.
-
-        Returns
-        -------
-        flagged : bool
-            True if any records were flagged, otherwise False.
+            Minimum time step between integrations, with differences smaller than this
+            causing the latter integration to be flagged. Default is 1e-6, units days.
         """
-        bad_inhid = self.in_data["inhid"][1:][np.diff(self.in_data["mjd"]) < time_limit]
-        if len(bad_inhid) == 0:
-            return False
+        mask = np.zeros(len(self.in_data), dtype=bool)
+        mask[1:] = np.diff(self.in_data["mjd"]) < time_limit
+        if not mask.any():
+            return
 
-        bad_sphid = self.sp_data.get_header_keys(where=("inhid", "eq", bad_inhid))
-        # Bitwise OR the 20th bit (misc antenna bit) for bad inhid records
-        new_flags = self.sp_data.get_value("flags", header_key=bad_sphid) | 1048576
-        self.sp_data.set_value("flags", new_flags, header_key=bad_sphid)
+        bad_sphid = self.sp_data.get_header_keys(
+            where=("inhid", "eq", self.in_data["inhid"][mask])
+        )
+
+        # Bitwise OR bit 21 (SFLAG_MISCELLANEOUS online) for bad inhid records
+        self.sp_data.set_value(
+            "flags",
+            self.sp_data.get_value("flags", header_key=bad_sphid) | 2097152,
+            header_key=bad_sphid,
+        )
         warnings.warn(
             f"{len(bad_sphid)} of {len(self.sp_data)} spectral "
             "records flagged due to time ordering of data."
         )
-        self.in_data._mask[self.in_data._index_query(header_key=bad_inhid)] = False
-        if update_filter:
-            self._update_filter(update_data=False)
-        return True
 
-    def flag_uvw_coords(self, bl_limit=1e-3, *, update_filter=True) -> bool:
+    def flag_uvw_coords(self, bl_limit=1e-3):
         """
         Flag data with bad uvw-coordinates.
 
         Parameters
         ----------
         bl_limit : float
-            Minimum baseline length, in meters, smaller than which baselines are
-            flagged. Default is 1e-3.
-        update_filter : bool
-            If set to True, update the masks to drop records that are completely flagged
-            If set to False, flags are not propagated (note that this may cause
-            inconsistencies in the data active in the object).  Default is True.
-
-        Returns
-        -------
-        flagged : bool
-            True if any records were flagged, otherwise False.
+            Minimum total baseline length, smaller than which baselines will be flagged.
+            Default is 1e-3, units is meters.
         """
         mask = (np.vstack(self.bl_data[["u", "v", "w"]]) ** 2).sum(axis=0) < bl_limit**2
-        # Pass over integrations that are masked, since the masks of the baselines
-        # that belong to them may not have been updated to match.
-        mask &= np.isin(self.bl_data["inhid"], self.in_data["inhid"])
-        bad_blhid = self.bl_data["blhid"][mask]
-        if len(bad_blhid) == 0:
-            return False
+        if not mask.any():
+            return
 
-        bad_sphid = self.sp_data.get_header_keys(where=("blhid", "eq", bad_blhid))
-        # Bitwise OR the 20th bit (misc antenna bit) for bad baseline records
-        new_flags = self.sp_data.get_value("flags", header_key=bad_sphid) | 1048576
-        self.sp_data.set_value("flags", new_flags, header_key=bad_sphid)
+        bad_sphid = self.sp_data.get_header_keys(
+            where=("blhid", "eq", self.bl_data["blhid"][mask])
+        )
+
+        # Bitwise OR bit 21 (SFLAG_MISCELLANEOUS online) for bad baseline records
+        self.sp_data.set_value(
+            "flags",
+            self.sp_data.get_value("flags", header_key=bad_sphid) | 2097152,
+            header_key=bad_sphid,
+        )
+
         warnings.warn(
             f"{len(bad_sphid)} of {len(self.sp_data)} spectral "
             "records flagged due to baseline length."
         )
-        self.bl_data._mask[self.bl_data._index_query(header_key=bad_blhid)] = False
-        if update_filter:
-            self._update_filter(update_data=False)
-        return True
 
-    def flag_bad_records(self, *, update_filter=True):
-        """
-        Flag bad records in the data set.
-
-        Parameters
-        ----------
-        update_filter : bool
-            If set to True, update the masks of the rest of the metadata to match once
-            records are flagged. Setting this to False leaves that to the caller.
-            Default is True.
-        """
-        # Dont need to check for flags here - we already have a bit to use.
+    def flag_bad_records(self):
+        """Flag bad records in the data set."""
+        # Set them bits! Everything gets marked in
         self.flag_shadowed_antennas()
-        flagged = self.flag_time_order(update_filter=False)
-        flagged |= self.flag_uvw_coords(update_filter=False)
-        if flagged and update_filter:
-            self._update_filter(update_data=False)
+        self.flag_time_order()
+        self.flag_uvw_coords()

@@ -8797,33 +8797,40 @@ class UVData(UVBase):
         apply_flags : bool
             If set to True, apply "wideband" flags to the visibilities, which are
             recorded by the realtime system to denote when data are expected to be bad
-            (e.g., antennas not on source, dewar warm). Default it true.
+            (e.g., antennas not on source, dewar warm). Default is True.
+        load_unflagged : bool
+            If set to True, only read records that do not have online flags applied
+            (including those set by `MirParser.flag_bad_records`). If set to False,
+            all data are loaded (although this may result in metadata being loaded
+            that cannot be carried by UVData objects, and may require run_check being
+            set to False in order to avoid errors). Default is True.
         apply_tsys : bool
             If set to False, data are returned as correlation coefficients (normalized
             by the auto-correlations). Default is True, which instead scales the raw
             visibilities and forward-gain of the antenna to produce values in Jy
             (uncalibrated).
         apply_dedoppler : bool or None
-            If set to True, data will be corrected for any doppler-tracking performed
+            If set to True, data will undo for any doppler-tracking performed
             during observations, and brought into the topocentric rest frame (default
-            for UVData objects), interpolating between channels where needed. If set to
-            None, the correction is instead rounded to whole channels as recorded on
-            disk (i.e., ahead of any averaging from `rechunk`), which needs no
-            interpolation. If set to False, no correction is applied. Default is None.
+            for UVData objects). If set to None, the correction is instead rounded to
+            whole channels as recorded on disk, such that no interpolation is needed.
+            If set to False, no correction is applied. Default is None.
         illum_dict : dict
             Dictionary which defines the illumination (antenna phase-center) offsets
-            for each antenna, used to correct the uvw coordinates for the displacement
-            of the effective antenna positions within the aperture plane (see
-            `calc_delta_uvw_from_offset_illum` for the model and conventions). Keys are
-            matched to antenna numbers, values are themselves dicts containing four
-            key/value pairs - "x0" (constant horizontal offset, fixed to the primary),
-            "y0" (constant vertical offset), "x1" (horizontal offset fixed to the
-            receiver cabin, i.e. before the Nasmyth mirror), "y1" (vertical offset fixed
-            to the receiver cabin). Values are in units of meters, as realized on the
-            primary (with +x and +y aligned to increasing azimuth and elevation,
-            respectively). Since uvw coordinates are shared across spectral windows,
-            data from receivers with different offsets should be read separately.
-            Default is None (no correction applied).
+            for each antenna, used to correct the uv-coordinates to account for the
+            effective shift in antenna position, as a function of elevation, antenna,
+            and receiver (see `MirParser.calc_delta_uvw_from_offset_illum`). Keys are
+            matched to antenna number, with values containing a dict with four key-value
+            pairs:
+                "x0" - constant horizontal offset, fixed to the primary,
+                "y0" - constant vertical offset,
+                "x1" - horizontal offset fixed to the receiver cabin,
+                "y1" - vertical offset fixed to the receiver cabin.
+            Values are in units of meters, as realized on the primary (with positive
+            values aligned to increasing azimith/elevation). Since uvw-coordinates are
+            shared across spectral windows and polarizations, data from receivers with
+            different offsets should be read separately. Default is None (no correction
+            applied).
         fix_tsys : dict
             Antennas to replace the system temperatures of with the median of the other
             antennas in the array. Keys are receiver numbers (0 for RxA, 1 for RxB),
@@ -8845,6 +8852,10 @@ class UVData(UVBase):
             Option to check the cross-check the internal metadata codes, and deselect
             data without valid matches, useful for automatically handling various data
             recording issues. Default is True.
+        fix_int_dict : bool
+            If set to True, scan the integration headers at read-in and repair where
+            necessary. Default is False, generally not needed (unless a prior read
+            failed with a MirPackdataError).
         metadata_only : bool
             Option to load metadata only (no visibilities). Default is False.
         run_check : bool
@@ -9731,6 +9742,7 @@ class UVData(UVBase):
         mir_select_where=None,
         apply_tsys=True,
         apply_flags=True,
+        load_unflagged=True,
         apply_dedoppler=None,
         illum_dict=None,
         fix_tsys=None,
@@ -9739,6 +9751,7 @@ class UVData(UVBase):
         compass_soln=None,
         swarm_only=True,
         codes_check=True,
+        fix_int_dict=False,
         recompute_nbls: bool | None = None,
     ):
         """
@@ -10134,32 +10147,39 @@ class UVData(UVBase):
             If set to True, apply "wideband" flags to the visibilities, which are
             recorded by the realtime system to denote when data are expected to be bad
             (e.g., antennas not on source, dewar warm). Default is True.
+        load_unflagged : bool
+            If set to True, only read records that do not have online flags applied
+            (including those set by `MirParser.flag_bad_records`). If set to False,
+            all data are loaded (although this may result in metadata being loaded
+            that cannot be carried by UVData objects, and may require run_check being
+            set to False in order to avoid errors). Default is True.
         apply_tsys : bool
             If set to False, data are returned as correlation coefficients (normalized
             by the auto-correlations). Default is True, which instead scales the raw
             visibilities and forward-gain of the antenna to produce values in Jy
             (uncalibrated).
         apply_dedoppler : bool or None
-            If set to True, data will be corrected for any doppler-tracking performed
+            If set to True, data will undo for any doppler-tracking performed
             during observations, and brought into the topocentric rest frame (default
-            for UVData objects), interpolating between channels where needed. If set to
-            None, the correction is instead rounded to whole channels as recorded on
-            disk (i.e., ahead of any averaging from `rechunk`), which needs no
-            interpolation. If set to False, no correction is applied. Default is None.
+            for UVData objects). If set to None, the correction is instead rounded to
+            whole channels as recorded on disk, such that no interpolation is needed.
+            If set to False, no correction is applied. Default is None.
         illum_dict : dict
             Dictionary which defines the illumination (antenna phase-center) offsets
-            for each antenna, used to correct the uvw coordinates for the displacement
-            of the effective antenna positions within the aperture plane (see
-            `calc_delta_uvw_from_offset_illum` for the model and conventions). Keys are
-            matched to antenna numbers, values are themselves dicts containing four
-            key/value pairs - "x0" (constant horizontal offset, fixed to the primary),
-            "y0" (constant vertical offset), "x1" (horizontal offset fixed to the
-            receiver cabin, i.e. before the Nasmyth mirror), "y1" (vertical offset fixed
-            to the receiver cabin). Values are in units of meters, as realized on the
-            primary (with +x and +y aligned to increasing azimuth and elevation,
-            respectively). Since uvw coordinates are shared across spectral windows,
-            data from receivers with different offsets should be read separately.
-            Default is None (no correction applied).
+            for each antenna, used to correct the uv-coordinates to account for the
+            effective shift in antenna position, as a function of elevation, antenna,
+            and receiver (see `MirParser.calc_delta_uvw_from_offset_illum`). Keys are
+            matched to antenna number, with values containing a dict with four key-value
+            pairs:
+                "x0" - constant horizontal offset, fixed to the primary,
+                "y0" - constant vertical offset,
+                "x1" - horizontal offset fixed to the receiver cabin,
+                "y1" - vertical offset fixed to the receiver cabin.
+            Values are in units of meters, as realized on the primary (with positive
+            values aligned to increasing azimith/elevation). Since uvw-coordinates are
+            shared across spectral windows and polarizations, data from receivers with
+            different offsets should be read separately. Default is None (no correction
+            applied).
         fix_tsys : dict
             Antennas to replace the system temperatures of with the median of the other
             antennas in the array. Keys are receiver numbers (0 for RxA, 1 for RxB),
@@ -10184,6 +10204,10 @@ class UVData(UVBase):
             recording issues. Default is True. Note this is different than the various
             checks done on the UVData object itself (controlled by other keywords listed
             here).
+        fix_int_dict : bool
+            If set to True, scan the integration headers at read-in and repair where
+            necessary. Default is False, generally not needed (unless a prior read
+            failed with a MirPackdataError).
 
         Raises
         ------
@@ -10441,6 +10465,7 @@ class UVData(UVBase):
                         mir_select_where=mir_select_where,
                         apply_tsys=apply_tsys,
                         apply_flags=apply_flags,
+                        load_unflagged=load_unflagged,
                         apply_dedoppler=apply_dedoppler,
                         illum_dict=illum_dict,
                         fix_tsys=fix_tsys,
@@ -10449,6 +10474,7 @@ class UVData(UVBase):
                         compass_soln=compass_soln,
                         swarm_only=swarm_only,
                         codes_check=codes_check,
+                        fix_int_dict=fix_int_dict,
                         # other
                         recompute_nbls=recompute_nbls,
                         time_axis_faster_than_bls=time_axis_faster_than_bls,
@@ -10581,6 +10607,7 @@ class UVData(UVBase):
                             mir_select_where=mir_select_where,
                             apply_tsys=apply_tsys,
                             apply_flags=apply_flags,
+                            load_unflagged=load_unflagged,
                             apply_dedoppler=apply_dedoppler,
                             illum_dict=illum_dict,
                             fix_tsys=fix_tsys,
@@ -10589,6 +10616,7 @@ class UVData(UVBase):
                             compass_soln=compass_soln,
                             swarm_only=swarm_only,
                             codes_check=codes_check,
+                            fix_int_dict=fix_int_dict,
                         )
 
                         uv_list.append(uv2)
@@ -10886,6 +10914,7 @@ class UVData(UVBase):
                     apply_dedoppler=apply_dedoppler,
                     apply_tsys=apply_tsys,
                     apply_flags=apply_flags,
+                    load_unflagged=load_unflagged,
                     illum_dict=illum_dict,
                     fix_tsys=fix_tsys,
                     pseudo_cont=pseudo_cont,
@@ -10893,6 +10922,7 @@ class UVData(UVBase):
                     compass_soln=compass_soln,
                     swarm_only=swarm_only,
                     codes_check=codes_check,
+                    fix_int_dict=fix_int_dict,
                     run_check=run_check,
                     check_extra=check_extra,
                     run_check_acceptability=run_check_acceptability,
