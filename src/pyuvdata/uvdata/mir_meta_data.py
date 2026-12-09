@@ -47,11 +47,11 @@ NEW_VIS_DTYPE = np.dtype("<i2")
 OLD_VIS_PAD = 4
 NEW_VIS_PAD = 0
 
-# Define the packed data header fields for autocorrelations (should be static)
-# Number of threads used to read the headers of old-style auto-correlation files. Those
-# reads are tiny and bound by latency on network filesystems, so more threads help.
+# Number of threads for reading the headers of old-style autos files. These reads are
+# small, and so mostly waiting on latency with network filesystems -- more threads help.
 HEADER_READ_THREADS = 16
 
+# Define the packed data header fields for autocorrelations (should be static)
 OLD_AUTO_HEADER = [
     ("antenna", "<i4"),
     ("nchunks", "<i4"),
@@ -380,8 +380,8 @@ sp_dtype = np.dtype(
         ("tsys1", np.float32),
         # Tsys for ant2 in baseline (K)
         ("tsys2", np.float32),
-        # Complex factor the stored visibilities still need (0 = none), e.g. to undo
-        # the sqrt(2) in v1 data or a phase from a mislabeled polarization
+        # Complex correction factor for the visibilities (0 = none), e.g., to undo the
+        # extra sqrt(2) in v1 data, or a phase from a mislabeled polarization
         ("vis_fac", np.complex64),
         # Spare value, always 0
         ("sparedbl5", np.float64),
@@ -516,17 +516,17 @@ def _copy_recarray(data, *, extra=0) -> np.ndarray:
     Make a copy of an array of records.
 
     Note that this is an internal helper function, not intended for general users.
-    Numpy copies a structured array one field at a time, which is slow for arrays
-    with as many fields as the MIR metadata have (by a factor of several). This
-    convenience function copies the records as bytes instead, with the same result.
+    Numpy copies structured arrays one field at a time, which is pretty slow for the
+    MIR metadata (since they have lots of fields). This copies the records as raw bytes
+    instead, which is several times faster.
 
     Parameters
     ----------
     data : ndarray
         Array to make a copy of.
     extra : int
-        Number of records worth of space to add to the end of the copy, the contents
-        of which are not initialized. Default is 0.
+        Number of extra (uninitialized) records to add to the end of the copy. Default
+        is 0.
 
     Returns
     -------
@@ -542,8 +542,7 @@ def _copy_recarray(data, *, extra=0) -> np.ndarray:
     ):
         copy_data.view(np.uint8)[: data.nbytes] = data.view(np.uint8)
     else:
-        # The bytes of the array are not all in the one block (or are not ours to
-        # copy as such), so fall back on the field-by-field copy.
+        # Fall back to the (slower) normal copy if we can't copy the raw bytes.
         copy_data[: data.size] = data
     return copy_data
 
@@ -875,11 +874,10 @@ class MirMetaData:
             to False. Default is False. Note that this cannot be used if setting
             `merge=True`.
         fast_concat : bool
-            If set to True, the header keys of `other` are taken to be distinct from
-            those of this object without checking, and its records are appended as they
-            are (with `merge`, `overwrite` and `discard_flagged` ignored). This keeps
-            the cost down when adding a small number of records to a large object.
-            Default is False.
+            If set to True, skip checking for overlapping header keys, and just append
+            the records of `other` (`merge`, `overwrite` and `discard_flagged` are
+            ignored). Useful when adding a few records to a large object, where those
+            checks are expensive. Default is False.
 
         Returns
         -------
@@ -913,9 +911,8 @@ class MirMetaData:
             if fast_concat:
                 idx1 = idx2 = slice(None)
                 mask1, mask2 = self._mask, other._mask
-                # Make room for the new records at the end of the array, in place if
-                # possible (which it is unless something else holds a reference to
-                # the array), since that saves having to copy what is already there.
+                # Try to resize in place first, which saves copying the existing
+                # records (this fails if something else holds a reference to the array).
                 old_size = new_obj._data.size
                 try:
                     new_obj._data.resize(old_size + other._data.size)
@@ -986,11 +983,10 @@ class MirMetaData:
             to False. Default is False. Note that this cannot be used if setting
             `merge=True`.
         fast_concat : bool
-            If set to True, the header keys of `other` are taken to be distinct from
-            those of this object without checking, and its records are appended as they
-            are (with `merge`, `overwrite` and `discard_flagged` ignored). This keeps
-            the cost down when adding a small number of records to a large object.
-            Default is False.
+            If set to True, skip checking for overlapping header keys, and just append
+            the records of `other` (`merge`, `overwrite` and `discard_flagged` are
+            ignored). Useful when adding a few records to a large object, where those
+            checks are expensive. Default is False.
 
         Returns
         -------
@@ -1213,7 +1209,7 @@ class MirMetaData:
             calling this method for, but is included as an argument to simplify
             argument processing for various calls.
         as_index : bool
-            If True, hand back index positions where criteria are met. Default is False,
+            If True, return index positions where criteria are met. Default is False,
             which instead passes back a boolean mask.
 
         Returns
@@ -1398,8 +1394,8 @@ class MirMetaData:
         ValueError
             If field_name is not a list, set, tuple, or str.
         """
-        # Note that a boolean mask is used here over index positions, since it is the
-        # faster of the two for pulling values out of large arrays of records.
+        # Boolean masks turn out to be faster than index arrays for pulling values out
+        # of large record arrays, so use one here.
         idx_arr = self._index_query(
             use_mask, where, and_where_args, header_key, index, as_index=False
         )
@@ -1825,11 +1821,10 @@ class MirMetaData:
 
     def _set_header_key_index_dict(self):
         """
-        Mark the header key to index position mapping as needing to be rebuilt.
+        Clear the header key to index position mapping.
 
         Note that this is an internal helper function, not intended for general users.
-        The mapping itself is built on first use rather than here, so this method only
-        discards whatever was cached.
+        The mapping gets rebuilt the next time it's needed (see `_header_key_index`).
         """
         self._header_key_index_dict = None
         self._header_key_sorted = None
@@ -1837,7 +1832,7 @@ class MirMetaData:
     @property
     def _header_key_index(self) -> dict:
         """
-        Map of header key value to index position, built on demand.
+        Map of header key value to index position.
 
         Note that this is an internal helper, not intended for general users. This is
         built on-the-fly as needed to lower the cost of loading in data sets.
@@ -1854,11 +1849,11 @@ class MirMetaData:
 
     def _keys_are_ordered(self) -> bool:
         """
-        Report whether header keys are ints in increasing order.
+        Check if the header keys are ints in increasing order.
 
-        Note that this is an internal helper, not intended for general users. When they
-        are, positions can be found by searching the key array rather than by looking
-        them up in a dict.
+        Note that this is an internal helper, not intended for general users. If they
+        are, index positions can be found with a binary search on the keys, without
+        having to build a dict.
         """
         if self._header_key_sorted is None:
             keys = self.get_header_keys(use_mask=False)
@@ -1874,9 +1869,9 @@ class MirMetaData:
         Find the index positions of a sequence of header keys.
 
         Note that this is an internal helper, not intended for general users. Header
-        keys are typically assigned in increasing order, in which case the positions can
-        be found with a search over the (already stored) key array. Objects with pseudo
-        header keys (tuples) or otherwise unordered keys fall back to that dict.
+        keys are usually in increasing order, in which case we can just search the key
+        array. Otherwise (e.g., pseudo header keys made of tuples), fall back to the
+        dict in `_header_key_index`.
 
         Parameters
         ----------
@@ -1897,48 +1892,14 @@ class MirMetaData:
             if not isinstance(header_key, np.ndarray):
                 header_key = np.asarray(list(header_key))
             if header_key.dtype.kind in "iu" and header_key.ndim == 1:
-                return self._search_header_keys(header_key)
+                keys = self.get_header_keys(use_mask=False)
+                pos = np.searchsorted(keys, header_key.astype(keys.dtype, copy=False))
+                if np.any(pos >= keys.size) or np.any(keys[pos] != header_key):
+                    raise KeyError("Header key mismatch detected.")
+
+                return pos
 
         return np.array([self._header_key_index[key] for key in header_key], dtype=int)
-
-    def _search_header_keys(self, lookup) -> np.ndarray:
-        """
-        Find the positions of integer header keys by searching the sorted key array.
-
-        Note that this is an internal helper, not intended for general users, and only
-        valid when `_keys_are_searchable` reports True.
-
-        Parameters
-        ----------
-        lookup : ndarray of int
-            Header key values to locate.
-
-        Returns
-        -------
-        index_arr : ndarray of int
-            Position of each entry of `lookup` within the data array.
-
-        Raises
-        ------
-        KeyError
-            If any entry of `lookup` is not present.
-        """
-        keys = self.get_header_keys(use_mask=False)
-
-        # Check that the array isn't empty, and that the mix/max ranges fall inside the
-        # (sorted) range of the keys we are looking at.
-        if lookup.size and (
-            not len(keys) or (lookup.min() < keys[0]) or (lookup.max() > keys[-1])
-        ):
-            raise KeyError("Header key(s) out of range for this object.")
-        lookup = lookup.astype(keys.dtype, copy=False)
-
-        pos = np.searchsorted(keys, lookup)
-        missing = keys[pos] != lookup
-        if np.any(missing):
-            raise KeyError(f"Header key(s) not found: {lookup[missing][:5].tolist()}")
-
-        return pos
 
     def _generate_new_header_keys(self, other) -> dict:
         """
@@ -2567,8 +2528,7 @@ class MirMetaData:
             for name in check_fields:
                 if self._data.size == 0:
                     break
-                # Look at the strings as arrays of bytes, one row per record, and zero
-                # out everything from the first null onwards.
+                # View the strings as bytes, and zero out everything past the first null
                 str_arr = np.ascontiguousarray(self._data[name])
                 byte_arr = str_arr.view(np.uint8).reshape(str_arr.size, -1)
                 byte_arr[np.logical_or.accumulate(byte_arr == 0, axis=1)] = 0
@@ -2883,10 +2843,8 @@ class MirMetaData:
             "chan_frac": np.zeros(len(start_idx), dtype=float),
         }
 
-        # Group together the spectral records by inhid, and find where the last of the
-        # values end for each. Records are nearly always in order of inhid already, in
-        # which case each group is a contiguous block of records that can be handled
-        # all at once, otherwise the records for each have to be sought out.
+        # Find where the last record ends for each inhid. Records are nearly always
+        # ordered by inhid, which makes this quick, otherwise fall back to group_by.
         inhid_arr = self.get_value("inhid", use_mask=use_mask)
         if len(inhid_arr) == 0:
             inhid_list = max_idx = []
@@ -2972,14 +2930,12 @@ class MirMetaData:
             significantly speed up the operation of the matching. Default is True if
             not supplying an str-type for `check_field`.
         this_data : ndarray
-            Values from this object to match on, if already in hand. These are the
-            values that would otherwise be read out of this object (either the header
-            keys or, if `reverse=True`, those of `check_field`), and supplying them
-            saves doing so again, which is costly for large objects. Only for use with
-            a single field.
+            Values from this object to match on (the header keys, or `check_field` if
+            `reverse=True`). Optional, but saves pulling them out again if they're
+            already available, which can be slow for large objects. Only works with a
+            single field.
         other_data : ndarray
-            Values from `other` to match against, if already in hand, as with
-            `this_data`.
+            Values from `other` to match against, similar to `this_data`.
 
         Returns
         -------
@@ -3028,10 +2984,9 @@ class MirMetaData:
                     other_data[idx] = other_data[idx].view(
                         "u" + other_data[idx].dtype.name
                     )
-            # Cast the first field to int64, scale it up past the largest value of
-            # the second field, then add the two to produce a unique key to search on.
-            # Scaling by no more than is needed keeps the keys compact, which allows
-            # for the faster of the lookups below (otherwise shift up by 32 bits).
+            # Combine the two fields into a single (unique) uint64 key, scaling up the
+            # first just past the max of the second. Keeping the keys compact lets us
+            # use the faster table lookup below (if too big, shift by 32 bits instead).
             scale = 1 + max(
                 int(this_data[1].max(initial=0)), int(other_data[1].max(initial=0))
             )
@@ -3828,32 +3783,28 @@ class MirAcData(MirMetaData):
             nchunks = np.fromfile(filepath, dtype=hdr_dtype, count=1)["nchunks"][0]
         nchunks = int(nchunks)
 
-        # Tabulate the total number of spectra
-        nspec = nrx * nchunks
-
-        # Determine the size of the packed data and of the full record (data + headers)
-        pack_size = OLD_AUTO_DTYPE.itemsize * nspec * nchan
-        rec_size = pack_size + hdr_dtype.itemsize
+        # Size of the full record (packed data + header) for a given number of chunks
+        def get_rec_size(nchunks):
+            return hdr_dtype.itemsize + (
+                OLD_AUTO_DTYPE.itemsize * nrx * nchunks * nchan
+            )
 
         # This bit of code is to warn of an unfortunately common problem with metadata
         # of MIR autos not being correctly recorded.
-        if (file_size % rec_size) != 0:
-            # Capture the most common long-standing bug, which halved nchunks
-            nchunks = nchunks << 1
-            nspec = nrx * nchunks
-            pack_size = OLD_AUTO_DTYPE.itemsize * nspec * nchan
-            rec_size = pack_size + hdr_dtype.itemsize
-            if (file_size % rec_size) != 0:
-                # Otherwise, go with the standard nchunks and raise an error
-                nchunks = nchunks >> 1
-                nspec = nrx * nchunks
-                pack_size = OLD_AUTO_DTYPE.itemsize * nspec * nchan
-                rec_size = pack_size + hdr_dtype.itemsize
-                # If the file size doesn't go in evenly, raise a warning
+        if (file_size % get_rec_size(nchunks)) != 0:
+            if (file_size % get_rec_size(nchunks << 1)) == 0:
+                # Capture the most common long-standing bug, which halved nchunks
+                nchunks = nchunks << 1
+            else:
+                # Otherwise, go with the standard nchunks and raise a warning
                 warnings.warn(
                     "Auto-correlation records appear to be an incorrect size, be aware "
                     "that the file may be corrupted or nchunks may be incorrectly set."
                 )
+
+        # Tabulate the total number of spectra, and the size of each record
+        nspec = nrx * nchunks
+        rec_size = get_rec_size(nchunks)
 
         # Pre-allocate the metadata array,
         nrec = file_size // rec_size
@@ -3864,11 +3815,10 @@ class MirAcData(MirMetaData):
         ac_data["isb"] = 1
         ac_data["correlator"] = 1
 
-        # Read just the headers, one small read each. On network filesystems these are
-        # bound by latency, so spread them across several threads, each with its own
-        # (unbuffered) file handle so that seek + read is safe on any platform. Note
-        # that a memmap of the file is much slower here, since readahead pulls in much
-        # of the (far larger) packed data along with each header.
+        # Read just the headers, spread across several threads since these reads are
+        # small and latency-bound on network filesystems. Each thread gets its own
+        # (unbuffered) file handle so that seek + read is thread-safe. Note that memmap
+        # is much slower here, since readahead pulls in lots of the packed data too.
         def read_headers(span):
             with open(filepath, "rb", buffering=0) as auto_file:
                 hdr_list = []
@@ -3893,8 +3843,8 @@ class MirAcData(MirMetaData):
         ac_data["corrchunk"] = np.tile(np.repeat(np.arange(1, nchunks + 1), nrx), nrec)
         ac_data["antrx"] = np.tile(np.arange(nrx), nchunks * nrec)
 
-        # Records for each inhid are written in a contiguous run. Data offsets are
-        # relative to the start of the run, which is also what int_dict records.
+        # Records for each inhid are written in a contiguous block, and data offsets are
+        # relative to the start of that block (same as in int_dict).
         new_run = np.ones(nrec, dtype=bool)
         new_run[1:] = hdr_arr["inhid"][1:] != hdr_arr["inhid"][:-1]
         run_start = np.flatnonzero(new_run)

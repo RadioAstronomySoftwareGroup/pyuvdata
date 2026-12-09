@@ -961,9 +961,11 @@ def test_mir_meta_add_fast_concat_resize(mir_bl_data, method, hold_ref):
 
     result = getattr(mir_bl_data, method)(mir_bl_copy, fast_concat=True)
     assert np.array_equal(result._data, exp_data)
-    # The array is only made larger in place if adding in place, with nothing else
-    # holding on to it.
-    assert (id(result._data) == orig_id) == ((method == "__iadd__") and not hold_ref)
+    # Adding out of place, or with something else holding on to the array, never
+    # resizes it in place. (Otherwise it may: numpy decides from reference counts,
+    # which vary with the Python and numpy versions.)
+    if method == "__add__" or hold_ref:
+        assert id(result._data) != orig_id
     if hold_ref:
         assert np.array_equal(ref, exp_data[:4])
     if method == "__add__":
@@ -1124,7 +1126,6 @@ def test_mir_codes_generate_new_header_keys_time_index(mir_codes_data):
     mir_codes_copy.set_value("code", "00:00:00.0", where=("v_name", "eq", "ra"))
     update_dict = mir_codes_data._generate_new_header_keys(mir_codes_copy)
     ra_icode = mir_codes_data.get_value("icode", where=("v_name", "eq", "ra"))
-    print(update_dict)
     assert "ira" in update_dict
     assert sorted(update_dict["ira"]) == sorted(ra_icode)
 
@@ -1156,14 +1157,11 @@ def test_mir_meta_search_header_keys(mir_bl_data):
     """Verify that searching for header keys catches those that are missing."""
     mir_bl_data._data["blhid"] = [1, 2, 4, 8]
     mir_bl_data._set_header_key_index_dict()
-    assert np.array_equal(
-        mir_bl_data._search_header_keys(np.array([8, 1, 4])), [3, 0, 2]
-    )
-    for lookup in [[0, 2], [2, 9]]:
-        with pytest.raises(KeyError, match="out of range for this object"):
-            mir_bl_data._search_header_keys(np.array(lookup))
-    with pytest.raises(KeyError, match=r"Header key\(s\) not found: \[3, 5\]"):
-        mir_bl_data._search_header_keys(np.array([2, 3, 5]))
+    assert np.array_equal(mir_bl_data._lookup_header_keys([8, 1, 4]), [3, 0, 2])
+    assert mir_bl_data._lookup_header_keys(np.array([], dtype=int)).size == 0
+    for lookup in [[0, 2], [2, 9], [2, 3, 5], [2**32 + 4]]:
+        with pytest.raises(KeyError, match="Header key mismatch detected."):
+            mir_bl_data._lookup_header_keys(lookup)
 
 
 def test_mir_meta_group_by_assume_unique(mir_bl_data):
