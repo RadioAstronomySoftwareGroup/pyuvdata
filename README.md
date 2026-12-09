@@ -156,7 +156,7 @@ Required:
 * docstring_parser>=0.15
 * h5py >= 3.7
 * numba >= 0.57.0
-* numpy >= 1.23
+* numpy >= 1.24
 * pyerfa >= 2.0.1.1
 * python >= 3.11
 * pyyaml >= 5.4.1
