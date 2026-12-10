@@ -5766,10 +5766,12 @@ class MirParser:
         # lengths between antennas versus their calculated uvws. Note that the scale
         # factor should be the same for all baselines in each receiver-sideband
         # combination, so for the sake of robustness we use the median across all
-        # baselines to calculate said scale factor.
+        # baselines to calculate said scale factor (bar those of zero length, e.g., from
+        # an antenna that was offline-but-recorded during obs, same cutoff threshold as
+        # what is used for MirParser.flag_uvw_coords).
         for idx in range(2):
             for jdx in range(2):
-                mask = (rx_idx == idx) & (sb_idx == jdx)
+                mask = (rx_idx == idx) & (sb_idx == jdx) & (meas_bl_length > 1e-3)
                 if np.any(mask):
                     scale_fac = np.median(exp_bl_length[mask] / meas_bl_length[mask])
                     u_vals[mask] *= scale_fac

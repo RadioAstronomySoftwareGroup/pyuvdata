@@ -3181,8 +3181,9 @@ def test_mir_fix_v3_noop(mir_data, from_file):
 
 @pytest.mark.parametrize("muck_antrx", [False, True])
 @pytest.mark.parametrize("muck_corrchunk", [False, True])
+@pytest.mark.parametrize("zero_bl", [False, True])
 @pytest.mark.parametrize("filever", ["1", "2"])
-def test_mir_fix_v3(mir_data, muck_antrx, muck_corrchunk, filever):
+def test_mir_fix_v3(mir_data, muck_antrx, muck_corrchunk, zero_bl, filever):
     with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
         mir_data = MirParser()._load_test_data(has_auto=True)
     mir_copy = mir_data.copy()
@@ -3199,6 +3200,11 @@ def test_mir_fix_v3(mir_data, muck_antrx, muck_corrchunk, filever):
 
     if muck_corrchunk:
         mir_copy.sp_data["corrchunk"] = 0
+
+    if zero_bl:
+        # Make one record a zero-length baseline, alongside a good one in its sideband
+        for item, val in [("iant2", 1), ("isb", 0), ("u", 0), ("v", 0), ("w", 0)]:
+            mir_copy.bl_data.set_value(item, val, index=[2])
 
     with check_warnings(
         UserWarning,
@@ -3250,6 +3256,12 @@ def test_mir_fix_v3(mir_data, muck_antrx, muck_corrchunk, filever):
     for item in ["lst", "ara", "adec", "mjd"]:
         assert np.isclose(mir_copy.in_data[item], mir_data.in_data[item], atol=3e-4)
         mir_copy.in_data[item] = mir_data.in_data[item]
+
+    if zero_bl:
+        for item in ["iant2", "isb", "u", "v", "w"]:
+            if item in ["u", "v", "w"]:
+                assert mir_copy.bl_data[item][2] == 0
+            mir_copy.bl_data.set_value(item, mir_data.bl_data[item][2], index=[2])
 
     # Check that stuff is within the single precision limit, since that's what the
     # uvw values are stored in.
