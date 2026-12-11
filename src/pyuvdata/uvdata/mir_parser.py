@@ -5881,23 +5881,22 @@ class MirParser:
         """Flag records from shadowed antennas."""
         from scipy.spatial.transform import Rotation
 
-        from ..telescopes import known_telescope_location
+        from ..telescopes import KNOWN_TELESCOPES
         from ..utils import ECEF_from_rotECEF
 
-        sma_loc = known_telescope_location("SMA").to("m")
+        sma_loc = KNOWN_TELESCOPES["SMA"]["location"].to("m")
         sma_lat = sma_loc.lat.rad
         sma_lon = sma_loc.lon.rad
         sma_loc = np.array(sma_loc.value.tolist())
 
-        # Determined from Google Maps, picket fence around Subaru at NW, SW, SE corners,
-        # raised from the ground (4170 m) by 41 m to cover the enclosure (fit to where
-        # calibrators lose and regain fringes)
-        # NW: lat=19.825700919110243, lon=-155.47626089626624, height=4211
-        loc1 = np.array([-5464531.280776156, -2493065.2118851137, 2150983.172738805])
-        # SW: lat=19.82533866312755, lon=-155.4762469705039, height=4211
-        loc2 = np.array([-5464543.057134241, -2493072.1891808226, 2150945.422071322])
-        # SE: lat=19.825341424869098, lon=-155.47585942328195, height=4211
-        loc3 = np.array([-5464526.099533021, -2493109.1080888086, 2150945.709872512])
+        # Picket fence around Subaru at NW, SW, SE corners (from Google Maps), w/
+        # height fit to where calibrators lose and regain fringes
+        # NW: lat=19.825700919110243, lon=-155.47626089626624, height=4201
+        loc1 = np.array([-5464522.722126143, -2493061.307200243, 2150979.781139475])
+        # SW: lat=19.82533866312755, lon=-155.4762469705039, height=4201
+        loc2 = np.array([-5464534.498465668, -2493068.284484972, 2150942.03053147])
+        # SE: lat=19.825341424869098, lon=-155.47585942328195, height=4201
+        loc3 = np.array([-5464517.540891008, -2493105.2033351343, 2150942.3183322065])
 
         bad_blhid = []
         for ant, rel_pos in self.antpos_data:
