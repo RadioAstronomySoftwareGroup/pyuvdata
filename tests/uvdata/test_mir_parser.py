@@ -769,6 +769,32 @@ def test_compass_bp_apply(mir_data: MirParser, compass_soln_file, muck_solns):
             assert (muck_solns != "none") == np.all(entry["flags"])
 
 
+def test_compass_bp_freq_slope(mir_data: MirParser, tmp_path):
+    """Test that a slope recorded w/ the bandpass scales it across each window."""
+    filename = os.path.join(tmp_path, "compass_soln.h5")
+    _make_compass_soln(filename, (0, 13))
+    mir_data.unload_data()
+    mir_data.read_compass_solns(filename)
+    ref_solns = mir_data._compass_bp_soln
+
+    freq = np.linspace(229e9, 231e9, 16384) + 1e10 * np.arange(16).reshape(2, 8, 1)
+    with h5py.File(filename, "r+") as file:
+        file["calibration/bandpass"].attrs["freq_slope"] = 0.4
+        file["meta/freq"] = freq
+
+    soln_dict = mir_data._read_compass_solns(filename)["bp_gains_corr"]
+    assert soln_dict.keys() == ref_solns.keys()
+    for key, soln in soln_dict.items():
+        ref, (_, rx1, _, rx2, sb, win) = ref_solns[key], key
+        # Applied once per antenna, w/ the solutions being what gets divided out
+        scale = 1.0
+        for rx in (rx1, rx2):
+            win_freq = freq[rx, 4 * sb + win - 1]
+            scale = scale * (win_freq / np.median(win_freq)) ** -0.4
+        np.testing.assert_allclose(soln["cal_soln"], ref["cal_soln"] * scale, rtol=5e-7)
+        np.testing.assert_array_equal(soln["weight_soln"], ref["weight_soln"])
+
+
 def test_compass_no_op(mir_data: MirParser, compass_soln_file):
     mir_data.read_compass_solns(
         compass_soln_file, load_flags=False, load_bandpass=False

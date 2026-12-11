@@ -4512,7 +4512,9 @@ class MirParser:
         ====================== ========================================================
 
         Also read is the root attribute `jypk`, the forward gain (in Jy/K) that COMPASS
-        uses in scaling data.
+        uses in scaling data, and (where recorded) the attribute `freq_slope` of the
+        bandpass, which is the applied power-law fit in amplitude versus frequency
+        (relative to the median frequency of each window).
         """
         # When we read in the COMPASS solutions, we will need to map some per-blhid
         # values to per-sphid values, so create an indexing array that we can do this
@@ -4630,6 +4632,12 @@ class MirParser:
             # BP gains (4D array)
             bp_shape = (Nrx, Nant, Nwin, -1)
             bp_arr = file[layout["bandpass"]][...].view(np.complex64).reshape(*bp_shape)
+            if "freq_slope" in file[layout["bandpass"]].attrs:
+                freq = file["meta/freq"][...]  # (Nrx, Nwin, Nchan)
+                freq_slope = file[layout["bandpass"]].attrs["freq_slope"]
+                # Normalize by the median for each receiver and window
+                rel_freq = freq / np.median(freq, axis=-1, keepdims=True)
+                bp_arr *= rel_freq[:, np.newaxis] ** freq_slope
 
             sefd_arr = np.square(file[layout["sefd"]])
 
