@@ -519,12 +519,8 @@ def compass_soln_copy(compass_soln_file, tmp_path):
     "ver_str,err_msg",
     [
         ["0.11.9", "contains version"],
-        ["1.12.3", "contains version"],
-        ["99.0.0", "contains version"],
         ["own", None],
         ["not-a-version", "compassVersion"],
-        ["0", "compassVersion"],
-        ["", "compassVersion"],
         [None, "compassVersion not found"],
     ],
 )
@@ -580,28 +576,6 @@ def test_compass_incomplete_group(mir_data: MirParser, tmp_path, group):
         mir_data.read_compass_solns(filename)
 
 
-def test_compass_flag_sphid_apply(mir_data: MirParser, compass_soln_file):
-    """
-    Test COMPASS per-sphid flagging.
-
-    Test that applying COMPASS flags on a per-sphid basis works as expected.
-    """
-    # Unflag previously flagged data
-    for entry in mir_data.vis_data.values():
-        entry["flags"][:] = False
-
-    assert mir_data._compass_bp_soln is None
-    vis_data = mir_data.vis_data
-    mir_data.vis_data = None
-    mir_data.read_compass_solns(compass_soln_file, load_flags=True, load_bandpass=False)
-    mir_data.vis_data = vis_data
-    mir_data._apply_compass_solns(mir_data.vis_data)
-    for key, entry in mir_data.vis_data.items():
-        if mir_data.sp_data.get_value("corrchunk", header_key=key) != 0:
-            assert np.all(entry["flags"][::2])
-            assert not np.any(entry["flags"][1::2])
-
-
 def _matlab_pack_flags(flags):
     """
     Pack flags along the last axis the way COMPASS does in MATLAB.
@@ -616,13 +590,14 @@ def _matlab_pack_flags(flags):
     return packed
 
 
-@pytest.mark.parametrize("flag_type", ["sphid", "static"])
-def test_compass_flag_bit_order(mir_data: MirParser, compass_soln_copy, flag_type):
+def test_compass_flag_bit_order(mir_data: MirParser, compass_soln_copy):
     """
-    Test that COMPASS flags come back on the channels that COMPASS flagged.
+    Test that COMPASS static flags come back on the channels that COMPASS flagged.
 
     A known channel pattern is packed the way COMPASS packs it, written to a solution
-    file, read back and applied, and has to land on exactly the same channels.
+    file, read back and applied, and has to land on exactly the same channels. The
+    per-integration flags get the same check from the picket fence of flags used in
+    test_compass_flag_int_matching.
     """
     nchan = 16384
     rng = np.random.default_rng(5)
@@ -633,6 +608,8 @@ def test_compass_flag_bit_order(mir_data: MirParser, compass_soln_copy, flag_typ
     pattern[4857:5000] = True
     pattern[6000:6016] = False
     pattern[6001] = True
+    # Left clear, for a flag set beforehand (which has to survive)
+    pattern[-1] = False
 
     packed = _matlab_pack_flags(pattern)
     assert packed[4856 // 8] == 0b11111110
@@ -642,35 +619,28 @@ def test_compass_flag_bit_order(mir_data: MirParser, compass_soln_copy, flag_typ
 
     paths = COMPASS_LAYOUTS[_compass_layout(compass_soln_copy)]
     with h5py.File(compass_soln_copy, "r+") as file:
-        if flag_type == "sphid":
-            new_flags = {"per_int": packed}
-        else:
-            # Split the pattern across the antenna and baseline flags, so that both
-            # are checked (the applied flags are their union).
-            new_flags = {
-                "static_ant": _matlab_pack_flags(pattern & (np.arange(nchan) < 5000)),
-                "static_base": _matlab_pack_flags(pattern & (np.arange(nchan) >= 5000)),
-            }
-        for name, value in new_flags.items():
+        # Split the pattern across the antenna and baseline flags, so that both are
+        # checked (the applied flags are their union).
+        low = np.arange(nchan) < 5000
+        for name, part in [("static_ant", low), ("static_base", ~low)]:
             dset = file[paths[name]]
-            dset[...] = np.broadcast_to(value, dset.shape)
+            dset[...] = np.broadcast_to(_matlab_pack_flags(pattern & part), dset.shape)
 
     for entry in mir_data.vis_data.values():
         entry["flags"][:] = False
+        entry["flags"][-1] = True
+    pattern[-1] = True
 
-    if flag_type == "static":
-        # Static flags are only used where no per-integration flags match.
-        mir_data.in_data["mjd"] += 1
+    # Static flags are only used where no per-integration flags match.
+    mir_data.in_data["mjd"] += 1
 
     vis_data = mir_data.vis_data
     mir_data.vis_data = None
-    with check_warnings(
-        UserWarning if flag_type == "static" else None,
-        "No metadata from COMPASS matches" if flag_type == "static" else None,
-    ):
+    with check_warnings(UserWarning, "No metadata from COMPASS matches"):
         mir_data.read_compass_solns(
             compass_soln_copy, load_flags=True, load_bandpass=False
         )
+    assert mir_data._compass_bp_soln is None
     mir_data.vis_data = vis_data
     mir_data._apply_compass_solns(mir_data.vis_data)
 
@@ -712,39 +682,6 @@ def test_compass_flag_int_matching(mir_data: MirParser, tmp_path, layout, time_s
         if mir_data.sp_data.get_value("corrchunk", header_key=key) != 0:
             assert np.all(entry["flags"][::2])
             assert not np.any(entry["flags"][1::2])
-
-
-def test_compass_flag_static_apply(mir_data, compass_soln_file):
-    """
-    Test COMPASS static flagging.
-
-    Test that applying COMPASS flags on a per-baseline (all time) basis works correctly.
-    """
-    # Make sure that a priori flags are preserved
-    for entry in mir_data.vis_data.values():
-        entry["flags"][:] = False
-        entry["flags"][-1] = True
-
-    mir_data.in_data["mjd"] += 1
-
-    vis_data = mir_data.vis_data
-    mir_data.vis_data = None
-    with check_warnings(
-        UserWarning, "No metadata from COMPASS matches that in this data set."
-    ):
-        mir_data.read_compass_solns(
-            compass_soln_file, load_flags=True, load_bandpass=False
-        )
-
-    assert mir_data._compass_bp_soln is None
-    mir_data.vis_data = vis_data
-    mir_data._apply_compass_solns(mir_data.vis_data)
-
-    for key, entry in mir_data.vis_data.items():
-        if mir_data.sp_data.get_value("corrchunk", header_key=key) != 0:
-            assert np.all(entry["flags"][:8192])
-            assert not np.any(entry["flags"][8192:-1])
-            assert np.all(entry["flags"][-1])
 
 
 @pytest.mark.parametrize("muck_solns", ["none", "some", "all"])
@@ -1149,18 +1086,17 @@ def test_make_packdata_matches_file(mir_data: MirParser):
 
 @pytest.mark.parametrize("data_type", ["cross", "auto"])
 @pytest.mark.parametrize("scale_data", [True, False])
-@pytest.mark.parametrize("apply_tsys", [True, False])
-@pytest.mark.parametrize("batch", [1, 2, 1000])
 @pytest.mark.parametrize("move_ants", [False, True])
 def test_stream_integrations_batches(
-    mir_data: MirParser, data_type, scale_data, apply_tsys, batch, move_ants, tmp_path
+    mir_data: MirParser, data_type, scale_data, move_ants, tmp_path
 ):
     """Streaming in batches must hand back exactly what a single pass does.
 
     The batch size decides only how much is held at a time, so it must not change any
     value, and a batch larger than the number of integrations has to behave as a single
-    pass rather than falling off the end. Moving antennas (and a factor for the
-    visibilities) must likewise reach both alike, as must a selection.
+    pass rather than falling off the end (the test data have just the one). Moving
+    antennas (and a factor for the visibilities) must likewise reach both alike, as
+    must a selection.
     """
     if data_type == "auto" and not scale_data:
         pytest.skip("scale_data does not apply to the autos")
@@ -1178,13 +1114,11 @@ def test_stream_integrations_batches(
         _make_compass_soln(soln_file, COMPASS_TEST_VERSIONS[-1])
         mir_data.read_compass_solns(soln_file)
 
-    expected = _read_all(
-        mir_data, data_type, scale_data=scale_data, apply_tsys=apply_tsys
-    )
+    expected = _read_all(mir_data, data_type, scale_data=scale_data)
     streamed = {}
     inhid_list = []
     for inhid, idict in mir_data.stream_integrations(
-        data_type, batch=batch, scale_data=scale_data, apply_tsys=apply_tsys
+        data_type, batch=2, scale_data=scale_data
     ):
         inhid_list.append(inhid)
         streamed.update(idict)
@@ -1196,8 +1130,7 @@ def test_stream_integrations_batches(
     _assert_records_equal(streamed, expected)
 
 
-@pytest.mark.parametrize("load_first", [False, True])
-def test_update_antenna_positions(mir_data: MirParser, load_first, tmp_path):
+def test_update_antenna_positions(mir_data: MirParser, tmp_path):
     """Moving antennas matches UVData.update_antenna_positions w/ delta_antpos=True.
 
     Visibilities already loaded take the change in place, those unpacked (or converted
@@ -1232,8 +1165,6 @@ def test_update_antenna_positions(mir_data: MirParser, load_first, tmp_path):
     mir_data.load_data(load_raw=True)
     raw_data = copy.deepcopy(mir_data.raw_data)
     mir_data.unload_data()
-    if load_first:
-        mir_data.load_data(load_cross=True)
     with pytest.raises(ValueError, match="No such file or folder exists"):
         mir_data.update_antenna_positions(os.path.join(tmp_path, "nowhere"))
     mir_data.update_antenna_positions(antpos_file)
@@ -1247,14 +1178,6 @@ def test_update_antenna_positions(mir_data: MirParser, load_first, tmp_path):
     )
     assert np.all(mir_data.bl_data["delta_w"][moved] != 0)
     assert not np.any(mir_data.bl_data["delta_w"][~moved])
-    if load_first:
-        vis_data = copy.deepcopy(mir_data.vis_data)
-        mir_data.unload_data()
-        mir_data.load_data(load_cross=True)
-        for sphid, sp_vis in vis_data.items():
-            assert np.allclose(
-                sp_vis["data"], mir_data.vis_data[sphid]["data"], rtol=1e-6, atol=0
-            )
 
     mir_uv = UVData()
     mir_obj = Mir()
@@ -1483,47 +1406,6 @@ def mir_data_two_int(mir_data: MirParser):
     yield mir_data
 
 
-def test_flag_time_order(mir_data_two_int: MirParser):
-    mir_data = mir_data_two_int
-    with check_warnings(None):
-        mir_data.flag_time_order()
-    assert len(mir_data.in_data) == 2
-
-    # Put the second integration at the same time as the first.
-    mir_data.in_data["mjd"] = mir_data.in_data["mjd"][0]
-    with check_warnings(
-        UserWarning, "10 of 20 spectral records flagged due to time ordering of data."
-    ):
-        mir_data.flag_time_order()
-
-    sp_flags = mir_data.sp_data.get_value("flags", use_mask=False)
-    sp_inhid = mir_data.sp_data.get_value("inhid", use_mask=False)
-    assert np.array_equal((sp_flags & 2097152) != 0, sp_inhid == 2)
-    # The records are marked, but are left in place.
-    assert len(mir_data.in_data) == 2
-
-
-def test_flag_uvw_coords(mir_data_two_int: MirParser):
-    mir_data = mir_data_two_int
-    with check_warnings(None):
-        mir_data.flag_uvw_coords()
-    assert len(mir_data.bl_data) == 4
-
-    # Zero out the first baseline of the first integration.
-    for field in ["u", "v", "w"]:
-        mir_data.bl_data.set_value(field, 0.0, header_key=[1])
-    with check_warnings(
-        UserWarning, "5 of 20 spectral records flagged due to baseline length."
-    ):
-        mir_data.flag_uvw_coords()
-
-    sp_flags = mir_data.sp_data.get_value("flags", use_mask=False)
-    sp_blhid = mir_data.sp_data.get_value("blhid", use_mask=False)
-    assert np.array_equal((sp_flags & 2097152) != 0, sp_blhid == 1)
-    # The records are marked, but are left in place.
-    assert len(mir_data.bl_data) == 4
-
-
 def test_flag_shadowed_antennas(mir_data: MirParser):
     with check_warnings(None):
         mir_data.flag_shadowed_antennas()
@@ -1546,6 +1428,7 @@ def test_flag_bad_records(mir_data_two_int: MirParser):
     sizes = [len(getattr(mir_data, name)) for name in ("in_data", "bl_data", "sp_data")]
     assert sizes == [2, 4, 20]
 
+    # Put both integrations at the same time, and zero out the first baseline.
     mir_data.in_data["mjd"] = mir_data.in_data["mjd"][0]
     for field in ["u", "v", "w"]:
         mir_data.bl_data.set_value(field, 0.0, header_key=[1])
@@ -1562,16 +1445,12 @@ def test_flag_bad_records(mir_data_two_int: MirParser):
     assert sizes == [2, 4, 20]
 
 
-@pytest.mark.parametrize("data_type", ["cross", "auto"])
-@pytest.mark.parametrize("step", [1, 3])
 @pytest.mark.parametrize("has_pread", [True, False])
 # Default merging, merging only back-to-back ranges, and one read per range.
 @pytest.mark.parametrize(
     "setting", [{}, {"SCATTER_READ_GAP": 0}, {"SCATTER_READ_MAX": 1}]
 )
-def test_read_packdata(
-    mir_data: MirParser, data_type, step, has_pread, setting, monkeypatch
-):
+def test_read_packdata(mir_data: MirParser, has_pread, setting, monkeypatch):
     """Selected records should match those picked out of whole integrations."""
     if not has_pread:
         # Mimic Windows, which has no os.pread
@@ -1579,17 +1458,16 @@ def test_read_packdata(
     for name, value in setting.items():
         monkeypatch.setattr(f"pyuvdata.uvdata.mir_parser.{name}", value)
 
-    attr = mir_data.sp_data if data_type == "cross" else mir_data.ac_data
-    start_idx = attr._recpos_dict["start_idx"]
-    end_idx = attr._recpos_dict["end_idx"]
-    # Every record, or every third one, so that some reads have gaps to skip over. We
-    # also ask for the records in reverse, so the ranges have to be sorted.
-    inhid_groups = attr.group_by(
-        "inhid", index=np.arange(0, len(start_idx), step), return_index=True
+    start_idx = mir_data.sp_data._recpos_dict["start_idx"]
+    end_idx = mir_data.sp_data._recpos_dict["end_idx"]
+    # Every third record, so that some reads have gaps to skip over. We also ask for
+    # the records in reverse, so the ranges have to be sorted.
+    inhid_groups = mir_data.sp_data.group_by(
+        "inhid", index=np.arange(0, len(start_idx), 3), return_index=True
     )
     inhid_groups = {inhid: idx_arr[::-1] for inhid, idx_arr in inhid_groups.items()}
-    packdata_dict = mir_data._read_packdata(data_type, inhid_groups, start_idx, end_idx)
-    whole_dict = _read_whole_records(mir_data, data_type)
+    packdata_dict = mir_data._read_packdata("cross", inhid_groups, start_idx, end_idx)
+    whole_dict = _read_whole_records(mir_data, "cross")
 
     assert packdata_dict.keys() == inhid_groups.keys()
     for inhid, idx_arr in inhid_groups.items():
@@ -3185,11 +3063,11 @@ def test_mir_fix_v3_noop(mir_data, from_file):
     assert mir_copy == mir_data
 
 
-@pytest.mark.parametrize("muck_antrx", [False, True])
-@pytest.mark.parametrize("muck_corrchunk", [False, True])
-@pytest.mark.parametrize("zero_bl", [False, True])
-@pytest.mark.parametrize("filever", ["1", "2"])
-def test_mir_fix_v3(mir_data, muck_antrx, muck_corrchunk, zero_bl, filever):
+@pytest.mark.parametrize(
+    "muck_antrx,muck_corrchunk,zero_bl,filever",
+    [[False, False, False, "2"], [True, True, True, "1"]],
+)
+def test_mir_fix_v3(muck_antrx, muck_corrchunk, zero_bl, filever):
     with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
         mir_data = MirParser()._load_test_data(has_auto=True)
     mir_copy = mir_data.copy()

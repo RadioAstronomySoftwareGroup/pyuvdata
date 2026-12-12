@@ -897,15 +897,17 @@ def test_mir_meta_add_concat(mir_bl_data, method):
 
 
 @pytest.mark.parametrize("method", ["__add__", "__iadd__"])
-def test_mir_meta_add_fast_concat(mir_bl_data, method, monkeypatch):
-    """Verify that records are appended as they are, without checking the keys."""
+@pytest.mark.parametrize("hold_ref", [True, False])
+def test_mir_meta_add_fast_concat(mir_bl_data, method, hold_ref, monkeypatch):
+    """
+    Verify that records are appended as they are, without checking the keys, and
+    whether or not the array can be resized.
+    """
     mir_bl_data._recpos_dict = {"start_idx": np.arange(4)}
     mir_bl_copy = mir_bl_data.copy()
     mir_bl_copy._data["blhid"] += 4
     mir_bl_copy._recpos_dict["start_idx"] += 4
     mir_bl_copy._set_header_key_index_dict()
-    orig_u = np.tile(mir_bl_data["u"], 2)
-    orig_v = np.tile(mir_bl_data["v"], 2)
 
     # Change a different field in each object, the values of which should carry over.
     mir_bl_data["u"] = [11, 12, 13, 14]
@@ -913,24 +915,34 @@ def test_mir_meta_add_fast_concat(mir_bl_data, method, monkeypatch):
     mir_bl_data._mask[:] = [True, False, True, False]
     mir_bl_copy._mask[:] = [False, False, True, True]
     exp_mask = [True, False, True, False, False, False, True, True]
+    exp_data = np.concatenate((mir_bl_data._data, mir_bl_copy._data))
 
     # The header keys are not to be looked at, which is where the cost is.
     def no_check(*args, **kwargs):
         raise AssertionError("_add_check should not be called.")
 
     monkeypatch.setattr(MirBlData, "_add_check", no_check)
+    orig_id = id(mir_bl_data._data)
+    # Holding a view of the array is enough to keep it from being resized.
+    ref = mir_bl_data._data[:] if hold_ref else None
 
     result = getattr(mir_bl_data, method)(mir_bl_copy, fast_concat=True)
     assert (mir_bl_data is result) == (method == "__iadd__")
-
-    assert np.array_equal(result._data["blhid"], np.arange(1, 9))
+    assert np.array_equal(result._data, exp_data)
     assert np.array_equal(result._mask, exp_mask)
     assert np.array_equal(result._recpos_dict["start_idx"], np.arange(8))
-    assert np.array_equal(result._data["u"], [11, 12, 13, 14, *orig_u[4:]])
-    assert np.array_equal(result._data["v"], [*orig_v[:4], 15, 16, 17, 18])
-
     # As with any other addition, the stored values are dropped.
     assert result._stored_values == {}
+
+    # Adding out of place, or with something else holding on to the array, never
+    # resizes it in place. (Otherwise it may: numpy decides from reference counts,
+    # which vary with the Python and numpy versions.)
+    if method == "__add__" or hold_ref:
+        assert id(result._data) != orig_id
+    if hold_ref:
+        assert np.array_equal(ref, exp_data[:4])
+    if method == "__add__":
+        assert np.array_equal(mir_bl_data._data, exp_data[:4])
 
 
 @pytest.mark.parametrize("contiguous", [True, False])
@@ -945,31 +957,6 @@ def test_mir_meta_copy_recarray(mir_bl_data, contiguous, extra):
     assert copy_data.size == (data.size + extra)
     assert np.array_equal(copy_data[: data.size], data)
     assert not np.shares_memory(copy_data, data)
-
-
-@pytest.mark.parametrize("method", ["__add__", "__iadd__"])
-@pytest.mark.parametrize("hold_ref", [True, False])
-def test_mir_meta_add_fast_concat_resize(mir_bl_data, method, hold_ref):
-    """Verify that records are appended whether or not the array can be resized."""
-    mir_bl_copy = mir_bl_data.copy()
-    mir_bl_copy._data["blhid"] += 4
-    mir_bl_copy._set_header_key_index_dict()
-    exp_data = np.concatenate((mir_bl_data._data, mir_bl_copy._data))
-    orig_id = id(mir_bl_data._data)
-    # Holding a view of the array is enough to keep it from being resized.
-    ref = mir_bl_data._data[:] if hold_ref else None
-
-    result = getattr(mir_bl_data, method)(mir_bl_copy, fast_concat=True)
-    assert np.array_equal(result._data, exp_data)
-    # Adding out of place, or with something else holding on to the array, never
-    # resizes it in place. (Otherwise it may: numpy decides from reference counts,
-    # which vary with the Python and numpy versions.)
-    if method == "__add__" or hold_ref:
-        assert id(result._data) != orig_id
-    if hold_ref:
-        assert np.array_equal(ref, exp_data[:4])
-    if method == "__add__":
-        assert np.array_equal(mir_bl_data._data, exp_data[:4])
 
 
 def test_mir_sp_recalc_dataoff(mir_sp_data: MirSpData):
