@@ -1980,6 +1980,29 @@ def test_calc_app_coords_time_obj():
     np.testing.assert_allclose(app_dec_to, app_dec_nto, rtol=0, atol=utils.RADIAN_TOL)
 
 
+@pytest.mark.parametrize(
+    "pos_idx",
+    [
+        [0, 0, 1, 1],  # position changes from one time to the next
+        [0, 1, 0, 1],  # two positions at each time
+        [0, 0, 1, 0],  # a position comes back at a later time, alongside another
+    ],
+)
+def test_calc_app_coords_shared_time(pos_idx):
+    # A position per row, two rows per time, matches computing every row on its own
+    # (which all_times_unique=True forces).
+    kwargs = {
+        "lon_coord": np.array([0.1, 0.2])[pos_idx],
+        "lat_coord": np.array([0.3, 0.4])[pos_idx],
+        "time_array": 2454600.0 + np.array([0.0, 0.0, 0.1, 0.1]),
+        "telescope_loc": EarthLocation.from_geodetic(lon=0, lat=1 * units.rad),
+    }
+    app_ra, app_dec = phs_utils.calc_app_coords(**kwargs)
+    check_ra, check_dec = phs_utils.calc_app_coords(**kwargs, all_times_unique=True)
+    np.testing.assert_allclose(app_ra, check_ra, rtol=0, atol=utils.RADIAN_TOL)
+    np.testing.assert_allclose(app_dec, check_dec, rtol=0, atol=utils.RADIAN_TOL)
+
+
 @pytest.mark.skipif(len(frame_selenoid) > 1, reason="lunarsky installed")
 def test_uvw_track_generator_errs():
     with pytest.raises(

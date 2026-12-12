@@ -2133,11 +2133,27 @@ def calc_app_coords(
     if isinstance(time_array, Time):
         time_array = time_array.utc.jd
 
+    unique_time_array = time_array
+    unique_mask = inverse = ...
     if not all_times_unique:
-        unique_time_array, unique_mask = np.unique(time_array, return_index=True)
-    else:
-        unique_time_array = time_array
-        unique_mask = slice(None)
+        # Hey, can we deduplicate the time array to improve performance?
+        if coord_type == "ephem" or np.size(lon_coord) == 1:
+            # If we've got an ephem object or only a single position, we only need to
+            # check for unique times for duplicate entries.
+            unique_time_array, unique_mask, inverse = np.unique(
+                time_array, return_index=True, return_inverse=True
+            )
+        else:
+            # Otherwise we need to check for unique combinations of time and coords.
+            unique_keys, unique_mask, inverse = np.unique(
+                np.column_stack([time_array, lon_coord, lat_coord]),
+                axis=0,
+                return_index=True,
+                return_inverse=True,
+            )
+            unique_time_array, lon_coord, lat_coord = unique_keys.T
+        # Build the inverse mapping to the original time array.
+        inverse = inverse.reshape(np.shape(time_array))
 
     if coord_type in ["driftscan", "unprojected"]:
         if lst_array is None:
@@ -2217,20 +2233,8 @@ def calc_app_coords(
     else:
         raise ValueError(f"Object type {coord_type} is not recognized.")
 
-    # Now that we've calculated all the unique values, time to backfill through the
-    # "redundant" entries in the Nblt axis.
-    app_ra = np.zeros(np.array(time_array).shape)
-    app_dec = np.zeros(np.array(time_array).shape)
-
-    for idx, unique_time in enumerate(unique_time_array):
-        if not all_times_unique:
-            select_mask = time_array == unique_time
-        else:
-            select_mask = idx
-        app_ra[select_mask] = unique_app_ra[idx]
-        app_dec[select_mask] = unique_app_dec[idx]
-
-    return app_ra, app_dec
+    # Fill in every row from the unique values we calculated.
+    return unique_app_ra[inverse], unique_app_dec[inverse]
 
 
 def calc_sidereal_coords(
