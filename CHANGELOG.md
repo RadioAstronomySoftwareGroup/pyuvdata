@@ -3,6 +3,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## Fixed
+- A bug in `utils.phasing.calc_app_coords`, where coordiantes arrays with more than one
+entry (duplicate entries in the time array) resulted in a ValueError when running
+`utils.phasing.transform_icrs_to_app`.
+
 ## [3.2.9] - 2025-11-18
 
 ### Added
