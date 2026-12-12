@@ -166,6 +166,14 @@ def _assert_records_equal(got, exp):
             assert np.array_equal(got[hid][field], val, equal_nan=True), (hid, field)
 
 
+def _read_all(mir_data, data_type, **kwargs):
+    # Read every selected record in a single pass, gathered up as `load_data` does.
+    data_dict = {}
+    for _, int_dict in mir_data.stream_integrations(data_type, batch=None, **kwargs):
+        data_dict.update(int_dict)
+    return data_dict
+
+
 def _read_whole_records(mir_data, data_type):
     # Read every integration on disk in full, header and all, one at a time. This is
     # slow but simple, which makes it a good reference for `_read_packdata`.
@@ -346,7 +354,7 @@ def test_mir_raw_data(mir_data, tmp_path):
     mir_data._write_cross_data(filepath)
     # Sub out the file we need to read from
     mir_data._file_dict = {filepath: list(mir_data._file_dict.values())[0]}
-    raw_data = mir_data._read_data("cross", scale_data=False)
+    raw_data = _read_all(mir_data, "cross", scale_data=False)
 
     assert raw_data.keys() == mir_data.raw_data.keys()
 
@@ -385,7 +393,7 @@ def test_mir_auto_data(mir_data: MirParser, tmp_path):
         reindex=True,
     )
     mir_data._file_dict[filepath]["auto"]["int_dict"] = int_dict
-    auto_data = mir_data._read_data("auto")
+    auto_data = _read_all(mir_data, "auto")
 
     assert auto_data.keys() == mir_data.auto_data.keys()
 
@@ -485,9 +493,9 @@ def test_compass_read_err(mir_data: MirParser, compass_soln_file):
 
     # Applied as data are read in, the solutions match `_apply_compass_solns` (to within
     # rounding, where numpy multiplies complex values w/ fused multiply-adds).
-    cal_data = mir_data._read_data("cross", apply_cal=True)
+    cal_data = _read_all(mir_data, "cross", apply_cal=True, apply_tsys=False)
     ref_data = mir_data._apply_compass_solns(
-        mir_data._read_data("cross", apply_cal=False)
+        _read_all(mir_data, "cross", apply_cal=False, apply_tsys=False)
     )
     for sphid, sp_vis in cal_data.items():
         assert np.array_equal(sp_vis["flags"], ref_data[sphid]["flags"])
@@ -1062,12 +1070,12 @@ def test_fix_int_dict_cross(mir_data):
     assert good_dict == mir_data._file_dict
 
     # Attempt to load the data
-    _ = mir_data._read_data("cross", scale_data=False)
+    _ = _read_all(mir_data, "cross", scale_data=False)
 
     # Plug in the bad entry again, which without the fix is caught on read.
     mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"] = bad_entry.copy()
     with pytest.raises(MirPackdataError, match="fix_int_dict=True"):
-        mir_data._read_data("cross", scale_data=False)
+        _read_all(mir_data, "cross", scale_data=False)
 
 
 @pytest.mark.parametrize(
@@ -1113,11 +1121,8 @@ def test_make_packdata_errs(mir_data: MirParser):
         [True, {"data_type": None}, "Argument for data_type not recognized"],
     ],
 )
-def test_read_data_errs(mir_data: MirParser, compass_soln, kwargs, err_msg):
+def test_stream_integrations_errs(mir_data: MirParser, compass_soln, kwargs, err_msg):
     mir_data._has_compass_soln = compass_soln
-    with pytest.raises(ValueError, match=err_msg):
-        mir_data._read_data(apply_cal=True, **kwargs)
-    # Streaming rejects bad arguments on the same terms.
     with pytest.raises(ValueError, match=err_msg):
         next(mir_data.stream_integrations(apply_cal=True, **kwargs))
 
@@ -1147,16 +1152,14 @@ def test_make_packdata_matches_file(mir_data: MirParser):
 @pytest.mark.parametrize("apply_tsys", [True, False])
 @pytest.mark.parametrize("batch", [1, 2, 1000])
 @pytest.mark.parametrize("move_ants", [False, True])
-def test_stream_integrations_matches_read_data(
+def test_stream_integrations_batches(
     mir_data: MirParser, data_type, scale_data, apply_tsys, batch, move_ants, tmp_path
 ):
-    """Streaming must hand back exactly what reading it all at once does.
+    """Streaming in batches must hand back exactly what a single pass does.
 
     The batch size decides only how much is held at a time, so it must not change any
     value, and a batch larger than the number of integrations has to behave as a single
-    pass rather than falling off the end. Note that `apply_tsys` is passed explicitly
-    to both, since the two methods default it differently -- `stream_integrations`
-    follows `load_data` rather than `_read_data`. Moving antennas (and a factor for the
+    pass rather than falling off the end. Moving antennas (and a factor for the
     visibilities) must likewise reach both alike, as must a selection.
     """
     if data_type == "auto" and not scale_data:
@@ -1175,8 +1178,8 @@ def test_stream_integrations_matches_read_data(
         _make_compass_soln(soln_file, COMPASS_TEST_VERSIONS[-1])
         mir_data.read_compass_solns(soln_file)
 
-    expected = mir_data._read_data(
-        data_type, scale_data=scale_data, apply_tsys=apply_tsys
+    expected = _read_all(
+        mir_data, data_type, scale_data=scale_data, apply_tsys=apply_tsys
     )
     streamed = {}
     inhid_list = []
@@ -1602,7 +1605,7 @@ def test_read_packdata(
 @pytest.mark.parametrize("value", [True, False])
 def test_load_data_withdrawn_kwargs(mir_data: MirParser, kwarg, value):
     """The withdrawn read keywords are still accepted, and ignored (with a warning)."""
-    ref = mir_data._read_data("cross", scale_data=False)
+    ref = _read_all(mir_data, "cross", scale_data=False)
     with check_warnings(DeprecationWarning, f"The {kwarg} keyword is deprecated"):
         mir_data.load_data(load_raw=True, **{kwarg: value})
     _assert_records_equal(mir_data.raw_data, ref)

@@ -1434,28 +1434,69 @@ class MirParser:
 
         return data_dict
 
-    def _iter_integrations(
-        self, data_type, *, batch, scale_data, apply_tsys, apply_cal
+    def stream_integrations(
+        self,
+        data_type="cross",
+        *,
+        batch=STREAM_BATCH_SIZE,
+        scale_data=True,
+        apply_tsys=True,
+        apply_cal=None,
     ):
         """
-        Read and unpack the selected data, one integration at a time.
+        Read the selected data one integration at a time.
 
-        Note that this is an internal helper function which is not meant for general
-        use. It does the work of both `_read_data` and `stream_integrations`, which
-        differ only in how many integrations they process at a time.
+        Yields spectral records on a per-integration basis, in the same format that
+        `load_data` would put into `vis_data`, `raw_data` or `auto_data`, so as to
+        support reading in a large data set without loading everything into memory
+        first. Records are yielded in sequential integration order, in the same order
+        that they would nominally appear if `load_data` produced them (which reads data
+        in through this method).
 
         Parameters
         ----------
+        data_type : str
+            Type of data to read, must either be "cross" or "auto".
         batch : int or None
-            Number of integrations to read from disk at once, or None to read all of
-            them in a single pass.
+            Number of integrations to read from disk at once, which effectively sets
+            the peak memory on read. If set to None, every selected integration is read
+            in a single pass, as `load_data` does. Default is `STREAM_BATCH_SIZE`.
+        scale_data : bool
+            If set to True and data are stored with a common scale-factor, a dictionary
+            containing the data in scaled/floating point format is returned. If set to
+            False, a dictionary containing the data read in the compact format is
+            returned. Default is True.
+        apply_cal : bool
+            If True, COMPASS-based bandpass and flags solutions will be applied upon
+            reading in of data. By default, solutions will be applied if they have been
+            loaded into the object.
+        apply_tsys : bool
+            If True, system temperature scaling will be applied on read. Only possible
+            when handing back unpacked cross spectra. Default False.
 
         Yields
         ------
         inhid : int
             Integration header key for the record.
         data_dict : dict
-            Spectral records for that integration.
+            Spectral records for that integration, keyed by `sphid` for crosses or
+            `achid` for autos. Each record is a dict. Unpacked records (as in `vis_data`
+            and `auto_data`) have "data" (np.complex64 for crosses, np.float32 for
+            autos), "flags" (bool) and "weights" (np.float32), each of length "nch".
+            Packed records (as in `raw_data`, with `scale_data=False`) have "data", an
+            array of np.int16 holding the real and imaginary parts (so twice "nch"
+            long), and "scale_fac", the np.int16 common exponent for the spectrum. The
+            value -32768 cannot come out of the packing used for MIR, so it is used to
+            mark flagged channels.
+
+        Raises
+        ------
+        ValueError
+            If `data_type` is not "cross" or "auto", or if `apply_cal` is requested but
+            no COMPASS solution is loaded, or if `apply_cal` is requested alongside
+            `scale_data=False`.
+        MirPackdataError
+            If the files on disk do not match their indexing information.
         """
         if data_type not in ["auto", "cross"]:
             raise ValueError(
@@ -1543,118 +1584,6 @@ class MirParser:
                 del packdata
 
                 yield inhid, data_dict
-
-    def _read_data(
-        self, data_type=None, *, scale_data=True, apply_cal=None, apply_tsys=False
-    ) -> dict:
-        """
-        Read "sch_read" mir file into a list of ndarrays.
-
-        Parameters
-        ----------
-        data_type : str
-            Type of data to read, must either be "cross" or "auto".
-        scale_data : bool
-            If set to True and data are stored with a common scale-factor, a dictionary
-            containing the data in scaled/floating point format is returned. If set to
-            False, a dictionary containing the data read in the compact format is
-            returned. Default is True.
-        apply_cal : bool
-            If True, COMPASS-based bandpass and flags solutions will be applied upon
-            reading in of data. By default, solutions will be applied if they have been
-            loaded into the object.
-        apply_tsys : bool
-            If True, system temperature scaling will be applied on read. Only possible
-            when handing back unpacked cross spectra. Default False.
-
-        Returns
-        -------
-        data_dict : dict
-            A dictionary, whose keys are matched to individual header keys -- if
-            `data_type="auto"`, then values of achid in `ac_data` are used; if
-            `data_type="cross"`, then  values of sphid in `sp_data`, are used. Matched
-            to each of these keys is a dict with two items. If the data are "compressed"
-            (like is typical for visibilities) and `scale_data=True`,  then a "raw data"
-            dict is passed, with keys "scale_fac", an np.int16 which describes the
-            common exponent for the spectrum, and "data", an array of typically np.int16
-            (of length equal to twice that found in "nch" for the corresponding metadata
-            container (n.b, the maximum negative integer value, -32768 for int16,
-            aren't possible with the compression scheme used for MIR, so this value is
-            used to mark flags). Otherwise this dict contains three keys: "data", an
-            array of np.complex64 containing the visibilities, "flags", an array of bool
-            containing the per-channel flags of the spectrum, and "weights", which
-            contains the per-channel weights for the spectrum (all of length equal to
-            `"nch"` in the relevant metadata container).
-        """
-        data_dict = {}
-        for _, int_dict in self._iter_integrations(
-            data_type,
-            batch=None,
-            scale_data=scale_data,
-            apply_tsys=apply_tsys,
-            apply_cal=apply_cal,
-        ):
-            data_dict.update(int_dict)
-        return data_dict
-
-    def stream_integrations(
-        self,
-        data_type="cross",
-        *,
-        batch=STREAM_BATCH_SIZE,
-        scale_data=True,
-        apply_tsys=True,
-        apply_cal=None,
-    ):
-        """
-        Read the selected data one integration at a time.
-
-        Yields spectral records on a per-integration basis, in the same format that
-        `load_data` would put into `vis_data` or `raw_data`, so as to support
-        reading in a large data set without loading everything into memory first.
-        Records are yielded in sequential integration order, in the same order that
-        they would nominally appear if `load_data` produced them.
-
-        Parameters
-        ----------
-        data_type : str
-            Type of data to read, either "cross" or "auto". Default is "cross"
-        batch : int
-            Number of integrations to read from disk at once, which effectively sets
-            the peak memory on read. Default is `STREAM_BATCH_SIZE`.
-        scale_data : bool
-            If True (default), return scaled (in Jy units) visibilities, matching what
-            `load_data` puts in `vis_data`. If False, return the packed "raw" records
-            instead, matching `load_data(load_raw=True)` and `raw_data`.
-        apply_tsys : bool
-            If True (default), scale visibilities by the tsys-derived forward gain.
-            Only meaningful when `scale_data=True`.
-        apply_cal : bool
-            If True, apply COMPASS bandpass and flags. Default is to apply them if
-            solutions have been read in, matching `load_data`.
-
-        Yields
-        ------
-        inhid : int
-            Integration header key for the record.
-        data_dict : dict
-            Spectral records for that integration, in the same format as `vis_data`
-            (or `raw_data` when `scale_data=False`).
-
-        Raises
-        ------
-        ValueError
-            If `data_type` is not "cross" or "auto", or if `apply_cal` is requested but
-            no COMPASS solution is loaded, or if `apply_cal` is requested alongside
-            `scale_data=False`.
-        """
-        yield from self._iter_integrations(
-            data_type,
-            batch=batch,
-            scale_data=scale_data,
-            apply_tsys=apply_tsys,
-            apply_cal=apply_cal,
-        )
 
     def _write_cross_data(self, filepath=None, *, append_data=False, raise_err=True):
         """
@@ -2536,10 +2465,15 @@ class MirParser:
         if load_cross:
             # Since we're loading in "fresh" data, tsys not yet been applied.
             self._tsys_applied = False
-            data_dict = self._read_data(
-                "cross", scale_data=load_vis, apply_tsys=bool(apply_tsys and load_vis)
-            )
-
+            # Read every selected integration in one pass, and gather them up.
+            data_dict = {}
+            for _, int_dict in self.stream_integrations(
+                "cross",
+                batch=None,
+                scale_data=load_vis,
+                apply_tsys=bool(apply_tsys and load_vis),
+            ):
+                data_dict.update(int_dict)
             setattr(self, "vis_data" if load_vis else "raw_data", data_dict)
 
         # We wrap the auto data here in a somewhat special way because of some issues
@@ -2547,7 +2481,10 @@ class MirParser:
         # we will fix this, but for now, we triage the autos here. Note that if we
         # already have the auto_data loaded, we can bypass this step.
         if load_auto:
-            self.auto_data = self._read_data("auto")
+            auto_data = {}
+            for _, int_dict in self.stream_integrations("auto", batch=None):
+                auto_data.update(int_dict)
+            self.auto_data = auto_data
 
     def unload_data(self, *, unload_vis=True, unload_raw=True, unload_auto=True):
         """
