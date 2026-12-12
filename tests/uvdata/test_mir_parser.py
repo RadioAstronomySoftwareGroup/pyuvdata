@@ -166,13 +166,28 @@ def _assert_records_equal(got, exp):
             assert np.array_equal(got[hid][field], val, equal_nan=True), (hid, field)
 
 
+def _read_whole_records(mir_data, data_type):
+    # Read every integration on disk in full, header and all, one at a time. This is
+    # slow but simple, which makes it a good reference for `_read_packdata`.
+    records = {}
+    for filepath, file_dict in mir_data._file_dict.items():
+        fdict = file_dict[data_type]
+        filename = os.path.join(filepath, fdict["filetype"])
+        for inhid, idict in fdict["int_dict"].items():
+            rec_dtype = np.dtype(
+                fdict["read_hdr_fmt"] + [("packdata", "B", idict["record_size"])]
+            )
+            records[inhid] = np.fromfile(
+                filename, dtype=rec_dtype, count=1, offset=idict["record_start"]
+            )[0]
+    return records
+
+
 def _packdata_args(mir_data, data_type):
     # The packed block of the test data's one integration, along with the header keys
     # and positions of the records within it, as the unpacking helpers take them.
     attr = mir_data.sp_data if data_type == "cross" else mir_data.ac_data
-    packdata = mir_data._read_packdata(
-        mir_data._file_dict, mir_data.in_data["inhid"], data_type
-    )[1][0]["packdata"]
+    packdata = _read_whole_records(mir_data, data_type)[1]["packdata"]
     return (
         packdata.view(NEW_VIS_DTYPE if data_type == "cross" else NEW_AUTO_DTYPE),
         attr.get_header_keys(),
@@ -1056,28 +1071,26 @@ def test_fix_int_dict_cross(mir_data):
 
 
 @pytest.mark.parametrize(
-    "kwargs,muck_int_dict,errfunc,errtype,errmsg",
+    "muck,errtype,errmsg",
     [
-        [{"raise_err": True}, True, pytest.raises, MirPackdataError, "File indexing "],
-        [{}, True, check_warnings, UserWarning, "File indexing information "],
-        [{"raise_err": True}, False, pytest.raises, ValueError, "inhid_arr contains "],
-        [{}, False, check_warnings, UserWarning, "inhid_arr contains keys not"],
+        [{"inhid": 2}, MirPackdataError, "File indexing information differs"],
+        [{"record_size": 5}, MirPackdataError, "File indexing information differs"],
+        [None, ValueError, "inhid_groups contains keys not found"],
     ],
 )
-def test_read_packdata_inhid_err(
-    kwargs, muck_int_dict, errfunc, errtype, errmsg, mir_data
-):
-    if muck_int_dict:
-        mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"][1] = {
-            "inhid": 2,
-            "record_size": 1048680,
-            "record_start": 0,
-        }
-        inhid_arr = [1]
+def test_read_packdata_errs(mir_data: MirParser, muck, errtype, errmsg):
+    """Bad indexing info, or integrations missing from disk, are caught on read."""
+    recpos = mir_data.sp_data._recpos_dict
+    inhid_groups = {1: np.arange(len(recpos["start_idx"]))}
+    if muck is None:
+        inhid_groups[2] = inhid_groups[1]
     else:
-        inhid_arr = [1, 2]
-    with errfunc(errtype, match=errmsg):
-        mir_data._read_packdata(mir_data._file_dict, inhid_arr=inhid_arr, **kwargs)
+        mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"][1].update(muck)
+
+    with pytest.raises(errtype, match=errmsg):
+        mir_data._read_packdata(
+            "cross", inhid_groups, recpos["start_idx"], recpos["end_idx"]
+        )
 
 
 def test_make_packdata_errs(mir_data: MirParser):
@@ -1109,13 +1122,11 @@ def test_read_data_errs(mir_data: MirParser, compass_soln, kwargs, err_msg):
         next(mir_data.stream_integrations(apply_cal=True, **kwargs))
 
 
-def test_read_packdata__make_packdata(mir_data: MirParser):
-    """Verify that making packdata produces the same result as reading packdata"""
+def test_make_packdata_matches_file(mir_data: MirParser):
+    """Verify that making packdata gives back the same records as are on disk."""
     mir_data.load_data(load_raw=True)
 
-    _read_data = mir_data._read_packdata(
-        mir_data._file_dict, mir_data.in_data["inhid"], "cross"
-    )
+    whole_dict = _read_whole_records(mir_data, "cross")
 
     make_data = mir_data._make_packdata(
         int_dict=mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"],
@@ -1126,9 +1137,9 @@ def test_read_packdata__make_packdata(mir_data: MirParser):
         data_type="cross",
     )
 
-    assert _read_data.keys() == make_data.keys()
-    for key in _read_data:
-        assert np.array_equal(_read_data[key][0], make_data[key])
+    assert whole_dict.keys() == make_data.keys()
+    for key in whole_dict:
+        assert np.array_equal(whole_dict[key], make_data[key])
 
 
 @pytest.mark.parametrize("data_type", ["cross", "auto"])
@@ -1411,31 +1422,6 @@ def test_read_make_v3_compliant_deprecated():
     assert mir_data.in_data._size == 1
 
 
-def test_check_packdata_headers():
-    """Verify that integration headers are checked against the indexing info."""
-    hdr_fmt = [("inhid", "<i4"), ("record_size", "<i4")]
-    int_dict = {1: {"inhid": 1, "record_size": 10, "record_start": 0}}
-    args = (int_dict, hdr_fmt, "cross")
-
-    # Nothing to check if the headers carry neither of the values, and nothing to
-    # check against for integrations that are not indexed.
-    with check_warnings(None):
-        MirParser._check_packdata_headers({1: {"inhid": 2}}, int_dict, [], "cross", 1)
-        MirParser._check_packdata_headers(
-            {1: {"inhid": 1, "record_size": 10}, 2: {"inhid": 9, "record_size": 9}},
-            *args,
-            True,
-        )
-
-    for bad_header in [{"inhid": 2, "record_size": 10}, {"inhid": 1, "record_size": 5}]:
-        with pytest.raises(MirPackdataError, match="Cannot read in cross data."):
-            MirParser._check_packdata_headers({1: bad_header}, *args, True)
-        with check_warnings(UserWarning, "The cross data may be corrupted."):
-            MirParser._check_packdata_headers({1: bad_header}, *args, None)
-        with check_warnings(None):
-            MirParser._check_packdata_headers({1: bad_header}, *args, False)
-
-
 @pytest.mark.parametrize("mode", ["loaded", "reload", "convert"])
 def test_delta_w_unchanged_baselines(mir_data: MirParser, mode, tmp_path):
     """Verify that baselines with no change in w have their visibilities left alone."""
@@ -1574,22 +1560,42 @@ def test_flag_bad_records(mir_data_two_int: MirParser):
 
 
 @pytest.mark.parametrize("data_type", ["cross", "auto"])
-@pytest.mark.parametrize("scale_data", [True, False])
+@pytest.mark.parametrize("step", [1, 3])
 @pytest.mark.parametrize("has_pread", [True, False])
-def test_read_data_scatter_matches_serial(
-    mir_data: MirParser, data_type, scale_data, has_pread, monkeypatch
+# Default merging, merging only back-to-back ranges, and one read per range.
+@pytest.mark.parametrize(
+    "setting", [{}, {"SCATTER_READ_GAP": 0}, {"SCATTER_READ_MAX": 1}]
+)
+def test_read_packdata(
+    mir_data: MirParser, data_type, step, has_pread, setting, monkeypatch
 ):
-    """Both read paths must hand back the same values through `_read_data`."""
-    if data_type == "auto" and not scale_data:
-        pytest.skip("scale_data does not apply to the autos")
+    """Selected records should match those picked out of whole integrations."""
     if not has_pread:
         # Mimic Windows, which has no os.pread
         monkeypatch.delattr(os, "pread", raising=False)
+    for name, value in setting.items():
+        monkeypatch.setattr(f"pyuvdata.uvdata.mir_parser.{name}", value)
 
-    scatter = mir_data._read_data(data_type, scale_data=scale_data, scatter_read=True)
-    serial = mir_data._read_data(data_type, scale_data=scale_data, scatter_read=False)
+    attr = mir_data.sp_data if data_type == "cross" else mir_data.ac_data
+    start_idx = attr._recpos_dict["start_idx"]
+    end_idx = attr._recpos_dict["end_idx"]
+    # Every record, or every third one, so that some reads have gaps to skip over. We
+    # also ask for the records in reverse, so the ranges have to be sorted.
+    inhid_groups = attr.group_by(
+        "inhid", index=np.arange(0, len(start_idx), step), return_index=True
+    )
+    inhid_groups = {inhid: idx_arr[::-1] for inhid, idx_arr in inhid_groups.items()}
+    packdata_dict = mir_data._read_packdata(data_type, inhid_groups, start_idx, end_idx)
+    whole_dict = _read_whole_records(mir_data, data_type)
 
-    _assert_records_equal(scatter, serial)
+    assert packdata_dict.keys() == inhid_groups.keys()
+    for inhid, idx_arr in inhid_groups.items():
+        packdata, sidx_arr, eidx_arr, _ = packdata_dict[inhid]
+        whole = whole_dict[inhid]["packdata"].view(packdata.dtype)
+        assert eidx_arr[-1] == len(packdata)
+        for idx, sidx, eidx in zip(idx_arr, sidx_arr, eidx_arr, strict=True):
+            exp = whole[start_idx[idx] : end_idx[idx]]
+            assert packdata[sidx:eidx].tobytes() == exp.tobytes()
 
 
 @pytest.mark.parametrize("kwarg", ["use_mmap", "read_only"])
@@ -1600,35 +1606,6 @@ def test_load_data_withdrawn_kwargs(mir_data: MirParser, kwarg, value):
     with check_warnings(DeprecationWarning, f"The {kwarg} keyword is deprecated"):
         mir_data.load_data(load_raw=True, **{kwarg: value})
     _assert_records_equal(mir_data.raw_data, ref)
-
-
-@pytest.mark.parametrize(
-    "offsets,lengths,kwargs,nreads",
-    [
-        [[0, 100], [100, 100], {}, 1],  # adjacent -> merged
-        [[0, 1 << 20], [100, 100], {}, 2],  # far apart -> separate
-        [[0, 200], [100, 100], {"max_gap": 10}, 2],  # gap wider than allowed
-        [[0, 10, 20], [10, 10, 10], {"max_bytes": 15}, 3],  # merge capped by size
-        [[500, 0], [100, 100], {}, 1],  # unsorted input, close enough to merge
-        [[500, 0], [100, 100], {"max_gap": 10}, 2],  # unsorted input, kept apart
-    ],
-)
-def test_coalesce_ranges(offsets, lengths, kwargs, nreads):
-    """Ranges merge only when they are close enough and the result stays bounded."""
-    offsets = np.array(offsets)
-    lengths = np.array(lengths)
-    reads = MirParser._coalesce_ranges(offsets, lengths, **kwargs)
-    assert len(reads) == nreads
-
-    # Every range must sit inside exactly one read, and reads must not overlap.
-    seen = set()
-    for start, size, members in reads:
-        for idx in members:
-            assert start <= offsets[idx]
-            assert (offsets[idx] + lengths[idx]) <= (start + size)
-            assert idx not in seen
-            seen.add(idx)
-    assert seen == set(range(len(offsets)))
 
 
 @pytest.mark.parametrize("scale_data", [True, False])

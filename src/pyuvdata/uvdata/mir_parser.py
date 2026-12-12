@@ -49,15 +49,15 @@ from .mir_meta_data import (
 
 __all__ = ["MirParser", "MirPackdataError", "MirCompassError"]
 
-# Number of scattered reads to make in one go -- this number comes after a bit of trial
-# and error, and may need to be further tuned, but 8 was the best number after testing
-# on a few different systems.
-SCATTER_READ_THREADS = 8
+# Number of scattered reads to make in one go. Testing showed that 16 threads was the
+# sweet spot for performance for both NAS and local (laptop) storage.
+SCATTER_READ_THREADS = 16
 
-# Two values separated by less is more efficient to grab in a single read.
+# Records closer together than this (in bytes) are cheaper to grab in a single read.
 SCATTER_READ_GAP = 131072
 
-# Upper bound on a single coalesced read, set at 8 MB.
+# Upper bound on a single merged read, set at 8 MB. A single record bigger than this
+# still gets read in one go.
 SCATTER_READ_MAX = 8 << 20
 
 # Integrations to read at once when streaming based on peak memory usage plus fetch
@@ -719,209 +719,14 @@ class MirParser:
             for key in inhid_map:
                 int_dict[inhid_map[key]] = new_dict[key]
 
-    @staticmethod
-    def _coalesce_ranges(offsets, lengths, max_gap=None, max_bytes=None) -> list:
+    def _read_packdata(self, data_type, inhid_groups, recpos_start, recpos_end) -> dict:
         """
-        Merge nearby byte ranges into single reads.
+        Read the selected spectral records from disk.
 
         Note that this is an internal helper function which is not meant for general
-        use. Scattered reads are dominated by latency (rather than bandwidth), so ranges
-        separated by a small gap are cheaper to grab in a single read.
-
-        Parameters
-        ----------
-        offsets : ndarray of int
-            Start of each range, in bytes, from the beginning of the file.
-        lengths : ndarray of int
-            Length of each range, in bytes.
-        max_gap : int
-            Largest gap, in bytes, worth reading through rather than issuing a second
-            read. Default is `SCATTER_READ_GAP`.
-        max_bytes : int
-            Largest read to build by merging for a single thread/scattered read.
-            Default is `SCATTER_READ_MAX`.
-
-        Returns
-        -------
-        reads : list of tuple
-            One entry per read to issue, each a tuple of the read's start offset,
-            length, and the list of indices into `offsets` that it covers.
-        """
-        max_gap = SCATTER_READ_GAP if max_gap is None else max_gap
-        max_bytes = SCATTER_READ_MAX if max_bytes is None else max_bytes
-        order = np.argsort(offsets, kind="stable")
-
-        reads = []
-        start = end = None
-        members = []
-        for idx in order:
-            rec_start = int(offsets[idx])
-            rec_end = rec_start + int(lengths[idx])
-            if start is None:
-                start, end, members = rec_start, rec_end, [idx]
-            elif (rec_start - end <= max_gap) and (
-                max(end, rec_end) - start <= max_bytes
-            ):
-                end = max(end, rec_end)
-                members.append(idx)
-            else:
-                reads.append((start, end - start, members))
-                start, end, members = rec_start, rec_end, [idx]
-        if start is not None:
-            reads.append((start, end - start, members))
-
-        return reads
-
-    @staticmethod
-    def _check_packdata_headers(headers, int_dict, hdr_fmt, data_type, raise_err):
-        """
-        Compare integration headers against the object's indexing information.
-
-        Note that this is an internal helper function which is not meant for general
-        use. This verifies that integration record headers (ahead of packdata in the
-        file) match the integration number and size that it should.
-
-        Parameters
-        ----------
-        headers : dict
-            Mapping of integration header key to the header record read from the file.
-        int_dict : dict
-            Per-integration indexing information for the file in question.
-        hdr_fmt : list
-            Format of the packdata headers, used to work out what is checkable.
-        data_type : str
-            Type of data being read, used only for the message.
-        raise_err : bool
-            Whether a mismatch should raise (True), warn (None), or pass silently
-            (False).
-
-        Raises
-        ------
-        MirPackdataError
-            If the headers disagree with `int_dict` and `raise_err=True`.
-        UserWarning
-            The same, when `raise_err=None`.
-        """
-        has_inhid = any("inhid" in item for item in hdr_fmt)
-        has_rs = any("record_size" in item for item in hdr_fmt)
-        if not (has_inhid or has_rs):
-            return
-
-        good_check = True
-        for inhid, packdata in headers.items():
-            if inhid not in int_dict:
-                continue
-            idict = int_dict[inhid]
-            if has_inhid and (idict["inhid"] != packdata["inhid"]):
-                good_check = False
-            if has_rs and (idict["record_size"] != packdata["record_size"]):
-                good_check = False
-
-        if not good_check:
-            if raise_err:
-                raise MirPackdataError(
-                    "File indexing information differs from that found in in "
-                    f"file_dict. Cannot read in {data_type} data. Reading the data set "
-                    "again with `fix_int_dict=True` may correct this."
-                )
-            elif raise_err is None:
-                warnings.warn(
-                    "File indexing information differs from that found in in "
-                    f"file_dict. The {data_type} data may be corrupted."
-                )
-
-    @staticmethod
-    def _pread_scatter(
-        read,
-        *,
-        fd,
-        filename,
-        offsets,
-        lengths,
-        owners,
-        hdr_dtype,
-        data_dtype,
-        packdata_dict,
-        index_dict,
-        headers,
-    ):
-        """
-        Conduct a single scattered read.
-
-        Note that this is an internal helper function which is not meant for general
-        use. Runs on a worker thread, reading in a block and putting it into a packdata
-        memory block.
-
-        Parameters
-        ----------
-        read : tuple
-            One entry from `_coalesce_ranges`: start offset, length, and the indices it
-            covers.
-        fd : int
-            Open file handle to read from.
-        filename : str
-            Name of the file, used for error messages (and to read from where os.pread
-            is not available, i.e., on Windows).
-        offsets, lengths : list of int
-            Start of each range, in bytes.
-        lengths : list of int
-            Length of each range, in bytes.
-        owners : list of tuple
-            For each range, the integration it belongs to and its row within that
-            integration's buffer, or -1 for the integration header.
-        hdr_dtype, data_dtype : numpy dtype
-            Format of the packdata headers and of the data itself.
-        packdata_dict, index_dict, headers : dict
-            Destinations, as described in `_scatter_read_packdata`. Modified in place.
-
-        Raises
-        ------
-        MirPackdataError
-            If the read exceeds the file bounds, indicating the file is truncated.
-        """
-        start, size, members = read
-        if hasattr(os, "pread"):
-            buf = os.pread(fd, size, start)
-        else:
-            # No pread on Windows, so use a handle of our own (safe across threads).
-            with open(filename, "rb", buffering=0) as data_file:
-                data_file.seek(start)
-                buf = data_file.read(size)
-        if len(buf) != size:
-            raise MirPackdataError(
-                f"Read past the end of {filename}; the file appears truncated. Reading "
-                "the data set again with `fix_int_dict=True` may correct this."
-            )
-
-        # Wrap the buffer once as bytes -- slicing the bytes object directly makes an
-        # extra copy, and making a new array per record is slow with thousands of them.
-        src = np.frombuffer(buf, dtype=np.uint8)
-        itemsize = data_dtype.itemsize
-
-        for idx in members:
-            inhid, row = owners[idx]
-            rel = offsets[idx] - start
-            if row < 0:
-                headers[inhid] = np.frombuffer(
-                    buf, dtype=hdr_dtype, count=1, offset=rel
-                )[0]
-                continue
-            sidx = index_dict[inhid][0][row] * itemsize
-            dst = packdata_dict[inhid][0].view(np.uint8)
-            dst[sidx : sidx + lengths[idx]] = src[rel : rel + lengths[idx]]
-
-    def _scatter_read_packdata(
-        self, data_type, inhid_groups, recpos_start, recpos_end, *, raise_err=None
-    ) -> tuple[dict, dict]:
-        """
-        Read only the selected spectral records, using many reads at once.
-
-        Note that this is an internal helper function which is not meant for general
-        use. This function will perform a "scattered" read, which allows for multiple
-        threads to pull in data from disk in parallel rather than running single
-        threaded in serial. This is particularly beneficial for partial reads, where
-        the file can be read in blocks rather than in the whole integrations.
-
+        use. Only the bytes for the selected records are read, rather than whole
+        integrations, with the selected records for each integration packed together
+        into a single array.
 
         Parameters
         ----------
@@ -935,272 +740,149 @@ class MirParser:
         recpos_end : ndarray of int
             End position of every record within its integration (in units of the data
             dtype, NOT bytes).
-        raise_err : bool
-            By default, the method will raise a warning if something is internally
-            inconsistent with the headers in the file, which can happen if the data
-            are corrupted in some way. Setting this to True will cause an error to be
-            raised instead, and setting to False will cause no message to be raised.
 
         Returns
         -------
         packdata_dict : dict
-            Mapping of integration header key to a tuple of the compacted buffer (viewed
-            as the data dtype), the data dtype, and whether the data share a common
-            exponent.
-        index_dict : dict
-            Mapping of integration header key to a tuple of the start and end index of
-            each selected record within that integration's compacted buffer, ordered to
-            match `inhid_groups`.
+            Mapping of integration header key to a tuple of the packed records (an
+            array of the data dtype), the start and end index of each record within
+            that array (ordered to match `inhid_groups`), and whether the data share a
+            common exponent.
 
         Raises
         ------
         MirPackdataError
-            If the file headers disagree with the object's indexing information and
-            `raise_err=True`.
-        UserWarning
-            The same, when `raise_err=None`.
+            If the file is shorter than the indexing information says, or if the
+            integration headers disagree with the indexing information.
+        ValueError
+            If `inhid_groups` contains integrations not found in any file.
         """
         packdata_dict = {}
-        index_dict = {}
-
+        headers = []
+        filenames = []
+        jobs = []
         for filepath, indv_file_dict in self._file_dict.items():
             fdict = indv_file_dict[data_type]
             hdr_dtype = np.dtype(fdict["read_hdr_fmt"])
-            hdr_size = hdr_dtype.itemsize
             data_dtype = fdict["read_data_fmt"]
             itemsize = data_dtype.itemsize
             int_dict = fdict["int_dict"]
-            filename = os.path.join(filepath, fdict["filetype"])
 
-            # Get the byte ranges needed for each integration. The integration header
-            # gets read in as well, so that it can be checked against int_dict.
-            offsets, lengths, owners = [], [], []
+            # Each range is a spot in the file, plus the bytes it gets copied into. We
+            # also read each integration header, so we can check it against int_dict.
+            offsets, dests = [], []
             for inhid, idx_arr in inhid_groups.items():
                 if inhid not in int_dict:
                     continue
                 rec_start = int(int_dict[inhid]["record_start"])
+                header = np.empty(1, dtype=hdr_dtype)
+                headers.append((header, int_dict[inhid]))
                 offsets.append(rec_start)
-                lengths.append(hdr_size)
-                owners.append((inhid, -1))
+                dests.append(header.view(np.uint8))
 
-                nvals = (recpos_end[idx_arr] - recpos_start[idx_arr]).astype(np.int64)
-                out_off = np.cumsum(nvals) - nvals
-                index_dict[inhid] = (out_off, out_off + nvals)
+                nvals = recpos_end[idx_arr] - recpos_start[idx_arr]
+                eidx_arr = np.cumsum(nvals)
+                sidx_arr = eidx_arr - nvals
+                packdata = np.empty(int(nvals.sum()), dtype=data_dtype)
                 packdata_dict[inhid] = (
-                    np.empty(int(nvals.sum()), dtype=data_dtype),
-                    data_dtype,
+                    packdata,
+                    sidx_arr,
+                    eidx_arr,
                     fdict["common_scale"],
                 )
-                for row, idx in enumerate(idx_arr):
-                    offsets.append(
-                        rec_start + hdr_size + (int(recpos_start[idx]) * itemsize)
+
+                data_start = rec_start + hdr_dtype.itemsize
+                offsets.extend((data_start + recpos_start[idx_arr] * itemsize).tolist())
+                raw = packdata.view(np.uint8)
+                dests.extend(
+                    raw[lo:hi]
+                    for lo, hi in zip(
+                        (sidx_arr * itemsize).tolist(),
+                        (eidx_arr * itemsize).tolist(),
+                        strict=True,
                     )
-                    lengths.append(int(nvals[row]) * itemsize)
-                    owners.append((inhid, row))
+                )
 
             if not offsets:
                 continue
+            filename = os.path.join(filepath, fdict["filetype"])
+            filenames.append(filename)
 
-            reads = self._coalesce_ranges(np.array(offsets), np.array(lengths))
-            headers = {}
+            # Merge ranges that sit close together into a single read, since scattered
+            # reads cost more in latency than in bytes. We cap how big a merged read
+            # gets, so there are still enough reads to keep all the threads busy.
+            members = []
+            for idx in np.argsort(offsets, kind="stable").tolist():
+                rec_start = offsets[idx]
+                rec_end = rec_start + len(dests[idx])
+                if not members:
+                    start, end = rec_start, rec_end
+                elif (rec_start - end > SCATTER_READ_GAP) or (
+                    max(end, rec_end) - start > SCATTER_READ_MAX
+                ):
+                    # Too far away, or too big to add to this read, so start a new one.
+                    jobs.append((filename, offsets, dests, start, end, members))
+                    start, end, members = rec_start, rec_end, []
+                end = max(end, rec_end)
+                members.append(idx)
+            jobs.append((filename, offsets, dests, start, end, members))
 
-            fd = os.open(filename, os.O_RDONLY)
-            try:
-                # Use partial here (rather than a closure) so that the workers don't
-                # depend on loop variables that may have changed by the time they run.
-                run = partial(
-                    self._pread_scatter,
-                    fd=fd,
-                    filename=filename,
-                    offsets=offsets,
-                    lengths=lengths,
-                    owners=owners,
-                    hdr_dtype=hdr_dtype,
-                    data_dtype=data_dtype,
-                    packdata_dict=packdata_dict,
-                    index_dict=index_dict,
-                    headers=headers,
+        if inhid_groups.keys() - packdata_dict.keys():
+            raise ValueError("inhid_groups contains keys not found in file_dict.")
+
+        fds = {}
+
+        # Note we need this function defined so that we can pass it along to the thread
+        # pool to take each block individually.
+        def read_block(job):
+            filename, offsets, dests, start, end, members = job
+            size = end - start
+            if hasattr(os, "pread"):
+                data = os.pread(fds[filename], size, start)
+            else:
+                # No pread on Windows, so each read opens its own handle.
+                with open(filename, "rb", buffering=0) as data_file:
+                    data_file.seek(start)
+                    data = data_file.read(size)
+            if len(data) != size:
+                raise MirPackdataError(
+                    f"Read past the end of {filename}; the file appears truncated. "
+                    "Reading the data set again with `fix_int_dict=True` may correct "
+                    "this."
                 )
-                if SCATTER_READ_THREADS > 1 and len(reads) > 1:
-                    with ThreadPoolExecutor(
-                        max_workers=min(SCATTER_READ_THREADS, len(reads))
-                    ) as pool:
-                        # list() to surface any failures in the threads
-                        list(pool.map(run, reads))
-                else:
-                    for read in reads:
-                        run(read)
-            finally:
+
+            # Wrap the read once, since making a new array for each record is slow.
+            src = np.frombuffer(data, dtype=np.uint8)
+            for idx in members:
+                dest = dests[idx]
+                rel = offsets[idx] - start
+                dest[:] = src[rel : rel + len(dest)]
+
+        try:
+            for filename in filenames:
+                fds[filename] = os.open(filename, os.O_RDONLY)
+            with ThreadPoolExecutor(SCATTER_READ_THREADS) as pool:
+                # list() to surface any errors in the threads
+                list(pool.map(read_block, jobs))
+        finally:
+            for fd in fds.values():
                 os.close(fd)
 
-            self._check_packdata_headers(
-                headers, int_dict, fdict["read_hdr_fmt"], data_type, raise_err
+        # Check the headers we read against int_dict.
+        bad_header = any(
+            header[key][0] != idict[key]
+            for header, idict in headers
+            for key in ("inhid", "record_size")
+            if key in header.dtype.names
+        )
+        if bad_header:
+            raise MirPackdataError(
+                "File indexing information differs from that found in file_dict. "
+                f"Cannot read in {data_type} data. Reading the data set again with "
+                "`fix_int_dict=True` may correct this."
             )
 
-        return packdata_dict, index_dict
-
-    @staticmethod
-    def _read_packdata(
-        file_dict=None, inhid_arr=None, data_type="cross", *, raise_err=None
-    ) -> dict:
-        """
-        Read packed data mir file into memory (@staticmethod).
-
-        Parameters
-        ----------
-        file_dict : dict
-            Dictionary which maps individual integrations to a specific packed data
-            record on disk. Keys are the path(s) to the data, with values that are
-            themselves dicts with keys of "auto" and/or "cross", which map to per-file
-            indexing information ("filetype": the name of the file in the Mir folder;
-            "int_dict": per-integration information that is typically generated by the
-            `_generate_recpos_dict` method of `MirParser.sp_data` and/or
-            `MirParser.ac_data`; "read_hdr_fmt": format of packed data headers;
-            "read_data_fmt": dtype specifying the packed data type; "common_scale":
-            whether the data share a common exponent, typically for int-stored values).
-        inhid_arr : sequence of int
-            Integration header keys to read the packed data of.
-        data_type : str
-            Type of data to read, must either be "cross" (cross-correlations) or "auto"
-            (auto-correlations). Default is "cross".
-        raise_err : bool
-            By default, the method will raise a warning if something is internally
-            inconsistent with the headers in the file, which can happen if the data
-            are corrupted in some way. Setting this to True will cause an error to be
-            raised instead, and setting to False will cause no message to be raised.
-
-        Returns
-        -------
-        int_data_dict : dict
-            Dictionary of the data, where the keys are inhid and the values are
-            the 'raw' block of values recorded in binary format for that inhid.
-        """
-        # Create a blank dict to plug values into
-        int_data_dict = {}
-
-        # We want to create a unique dtype for records of different sizes. This will
-        # make it easier/faster to read in a sequence of integrations of the same size.
-        size_set = {
-            rec_dict["record_size"]
-            for idict in file_dict.values()
-            for rec_dict in idict[data_type]["int_dict"].values()
-        }
-
-        key_set = list(inhid_arr)
-        key_check = len(key_set)
-        # We add an extra key here, None, which cannot match any of the values in
-        # int_start_dict (since inhid is type int). This basically tricks the loop
-        # below into spitting out the last integration
-        key_set.append(None)
-        for filepath, indv_file_dict in file_dict.items():
-            # Sort out the header format and details
-            hdr_fmt = indv_file_dict[data_type]["read_hdr_fmt"]
-            hdr_size = np.dtype(hdr_fmt).itemsize
-            data_dtype = indv_file_dict[data_type]["read_data_fmt"]
-            common_scale = indv_file_dict[data_type]["common_scale"]
-
-            # Populate a list of packdata dtypes for easy use
-            int_dtype_dict = {}
-            for int_size in size_set:
-                int_dtype_dict[int_size] = np.dtype(
-                    hdr_fmt + [("packdata", "B", int_size)]
-                )
-
-            # Initialize a few values before we start running through the data.
-            int_dict = indv_file_dict[data_type]["int_dict"]
-            inhid_list = []
-            last_offset = last_size = num_vals = del_offset = 0
-
-            # Read list is basically storing all of the individual reads that we need to
-            # execute in order to grab all of the data we need. Note that each entry
-            # here is going to correspond to a call to np.fromfile.
-            read_list = []
-
-            for ind_key in key_set:
-                if ind_key is None:
-                    # This helps flush out the last read/integration in this loop
-                    int_size = int_start = 0
-                else:
-                    try:
-                        rec_dict = int_dict[ind_key]
-                    except KeyError:
-                        continue
-                    key_check -= 1
-                    int_size = rec_dict["record_size"]
-                    int_start = rec_dict["record_start"]
-                if (int_size != last_size) or (
-                    last_offset + (hdr_size + last_size) * num_vals != int_start
-                ):
-                    # Numpy's fromfile works fastest when reading multiple instances
-                    # of the same dtype. As long as the record sizes are the same, we
-                    # can tie multiple file reads together into one call. The dtype
-                    # depends on the record size, which is why we have to dump the
-                    # data when last_size changes.
-                    if num_vals != 0 and last_size != 0:
-                        read_list.append(
-                            {
-                                "inhid_list": inhid_list,
-                                "int_dtype_dict": int_dtype_dict[last_size],
-                                "num_vals": num_vals,
-                                "del_offset": del_offset,
-                                "start_offset": last_offset,
-                                "data_dtype": [data_dtype] * len(inhid_list),
-                                "common_scale": [common_scale] * len(inhid_list),
-                            }
-                        )
-                    # Capture the difference between the last integration and this
-                    # integration that we're going to drop into the next read.
-                    del_offset = int_start - (last_offset + (num_vals * last_size))
-                    # Starting position for a sequence of integrations
-                    last_offset = int_start
-                    # Size of record (make sure all records are the same size in 1 read)
-                    last_size = int_size
-                    # Number of integrations in the read
-                    num_vals = 0
-                    # Tally all the inhid values in the read
-                    inhid_list = []
-                num_vals += 1
-                inhid_list.append(ind_key)
-            filename = os.path.join(filepath, indv_file_dict[data_type]["filetype"])
-            # Time to actually read in the data
-            with open(filename, "rb") as visibilities_file:
-                # Note that we do one open here to avoid the overheads associated
-                # with opening and closing the file each integration.
-                for read_dict in read_list:
-                    int_data_dict.update(
-                        zip(
-                            read_dict["inhid_list"],
-                            zip(
-                                np.fromfile(
-                                    visibilities_file,
-                                    dtype=read_dict["int_dtype_dict"],
-                                    count=read_dict["num_vals"],
-                                    offset=read_dict["del_offset"],
-                                ),
-                                read_dict["data_dtype"],
-                                read_dict["common_scale"],
-                                strict=True,
-                            ),
-                            strict=True,
-                        )
-                    )
-
-            # There is very little to check in the packdata records, so make sure each
-            # entry has the inhid and expected size.
-            MirParser._check_packdata_headers(
-                {inhid: packdata for inhid, (packdata, _, _) in int_data_dict.items()},
-                int_dict,
-                hdr_fmt,
-                data_type,
-                raise_err,
-            )
-        if key_check != 0:
-            if raise_err:
-                raise ValueError("inhid_arr contains keys not found in file_dict.")
-            elif raise_err is None:
-                warnings.warn("inhid_arr contains keys not found in file_dict.")
-
-        return int_data_dict
+        return packdata_dict
 
     @staticmethod
     def _make_packdata(
@@ -1753,7 +1435,7 @@ class MirParser:
         return data_dict
 
     def _iter_integrations(
-        self, data_type, *, batch, scale_data, apply_tsys, apply_cal, scatter_read=True
+        self, data_type, *, batch, scale_data, apply_tsys, apply_cal
     ):
         """
         Read and unpack the selected data, one integration at a time.
@@ -1799,8 +1481,6 @@ class MirParser:
 
         recpos_dict = metadata_attr._recpos_dict
         hid_arr = metadata_attr.get_header_keys(use_mask=False)
-        full_sidx_arr = recpos_dict["start_idx"]
-        full_eidx_arr = recpos_dict["end_idx"]
         inhid_groups = metadata_attr.group_by(
             "inhid", index=np.where(metadata_attr._mask)[0], return_index=True
         )
@@ -1819,37 +1499,17 @@ class MirParser:
         keys = list(inhid_groups)
         for start in [0] if batch is None else range(0, len(keys), batch):
             sub = {key: inhid_groups[key] for key in keys[start:][:batch]}
-            # Begin the process of reading the data in, stuffing the "packdata" arrays
-            # (to be converted into "raw" data) into the dict below.
-            index_dict = None
-            if scatter_read:
-                # Scatter read the records, and return a compacted array of values
-                packdata_dict, index_dict = self._scatter_read_packdata(
-                    data_type, sub, full_sidx_arr, full_eidx_arr, raise_err=True
-                )
-            else:
-                packdata_dict = self._read_packdata(
-                    file_dict=self._file_dict,
-                    inhid_arr=self.in_data["inhid"],
-                    data_type=data_type,
-                    raise_err=True,
-                )
+            # Read in the selected records for this batch of integrations. Record
+            # positions come back relative to each packed array (rather than the file).
+            packdata_dict = self._read_packdata(
+                data_type, sub, recpos_dict["start_idx"], recpos_dict["end_idx"]
+            )
 
             # Now parse the individual spectral records.
             for inhid, idx_arr in sub.items():
                 # Pop here lets us delete this at the end (and hopefully let garbage
                 # collection do it's job correctly).
-                packdata, data_dtype, common_scale = packdata_dict.pop(inhid)
-                if index_dict is None:
-                    # Packed data are stored as raw bytes, but the record positions
-                    # are in units of the data dtype, hence the view here.
-                    packdata = packdata["packdata"].view(data_dtype)
-                    sidx_arr = full_sidx_arr[idx_arr]
-                    eidx_arr = full_eidx_arr[idx_arr]
-                else:
-                    # The scatter read only returns the selected records, so positions
-                    # are relative to that buffer (rather than the file).
-                    sidx_arr, eidx_arr = index_dict.pop(inhid)
+                packdata, sidx_arr, eidx_arr, common_scale = packdata_dict.pop(inhid)
 
                 if norm_arr is not None:
                     sub_norm_arr = norm_arr[idx_arr]
@@ -1885,13 +1545,7 @@ class MirParser:
                 yield inhid, data_dict
 
     def _read_data(
-        self,
-        data_type=None,
-        *,
-        scale_data=True,
-        scatter_read=True,
-        apply_cal=None,
-        apply_tsys=False,
+        self, data_type=None, *, scale_data=True, apply_cal=None, apply_tsys=False
     ) -> dict:
         """
         Read "sch_read" mir file into a list of ndarrays.
@@ -1905,10 +1559,6 @@ class MirParser:
             containing the data in scaled/floating point format is returned. If set to
             False, a dictionary containing the data read in the compact format is
             returned. Default is True.
-        scatter_read : bool
-            If set to True, performs a "scattered" read, where multiple blocks of data
-            are read in parallel and reassembled, If False, data are read in serial.
-            Default is True, which is typically faster by a factor of several.
         apply_cal : bool
             If True, COMPASS-based bandpass and flags solutions will be applied upon
             reading in of data. By default, solutions will be applied if they have been
@@ -1943,7 +1593,6 @@ class MirParser:
             scale_data=scale_data,
             apply_tsys=apply_tsys,
             apply_cal=apply_cal,
-            scatter_read=scatter_read,
         ):
             data_dict.update(int_dict)
         return data_dict
