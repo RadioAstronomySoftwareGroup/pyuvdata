@@ -3,6 +3,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- The functions in `utils.bls_numba` are now cached, resulting in a modest boost to speed.
+- `UVData._add_phase_center` now writes to the phase center catalog without checking
+what exists if `force_update=True`.
+
+## Fixed
+- A bug in `utils.phasing.calc_app_coords`, where coordiantes arrays with more than one
+entry (duplicate entries in the time array) resulted in a ValueError when running
+`utils.phasing.transform_icrs_to_app`.
+- A bug where `UVData.split_phase_center` effectively resulted in a no-op.
+- A bug in `UVData.update_antenna_positions`, where w-projection was incorrectly
+applied when setting `delta_antpos=True`.
+- A bug in `UVData.write_ms` where the "SIGMA" column could contain unitialized values.
+
+
 ## [3.2.9] - 2025-11-18
 
 ### Added
