@@ -4330,18 +4330,19 @@ class MirParser:
             inhid_arr = self.in_data["inhid"]
 
             # Match each index to an inhid entry
-            index_dict = {}
+            index_dict = dict.fromkeys(range(len(mjd_compass)))
 
             # On occasion, there are some minor rounding issues with the time stamps
-            # than can affect things on the order of up to half a second, so we use
-            # isclose + an absolute tolerance of 0.5 seconds (in units of Julian days)
-            # to try and match COMPASS to Mir timestamp. This is shorter than the
-            # shortest possible integration time (as of 2022), so this should be
-            # specific enough for our purposes here.
+            # than can affect things on the order of up to half a second, so each Mir
+            # integration takes the nearest COMPASS timestamp within 0.5 seconds (in
+            # units of Julian days). The nearest rather than any match, since the
+            # first dump after a change of integration length is stamped early, and
+            # can land that close to the one before it.
             atol = 0.5 / 86400
-            for idx, mjd in enumerate(mjd_compass):
-                check = np.where(np.isclose(mjd, mjd_mir, atol=atol, rtol=0))[0]
-                index_dict[idx] = None if (len(check) == 0) else inhid_arr[check[0]]
+            for inhid, mjd in zip(inhid_arr, mjd_mir, strict=True):
+                idx = np.argmin(np.abs(mjd_compass - mjd))
+                if abs(mjd_compass[idx] - mjd) <= atol:
+                    index_dict[idx] = inhid
 
             # Pull out some metadata here for parsing the individual solutions. The
             # per-sphid flags are left on disk and read one integration at a time below,

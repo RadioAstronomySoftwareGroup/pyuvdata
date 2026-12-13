@@ -673,10 +673,13 @@ def test_compass_flag_int_matching(
         mjd = Time(mjd, format="mjd", scale="tt").utc.mjd
     filename = os.path.join(tmp_path, "compass_soln.h5")
     _make_compass_soln(
-        filename, layout, mjd=[mjd - 1, mjd, mjd + 1], time_scale=time_scale
+        filename,
+        layout,
+        mjd=[mjd - 0.3 / 86400, mjd, mjd + 0.3 / 86400],
+        time_scale=time_scale,
     )
     with h5py.File(filename, "r+") as file:
-        # Only the middle integration matches; flag everything in the other two.
+        # The middle integration is the nearest; flag everything in the other two.
         per_int = file[COMPASS_LAYOUTS[layout]["per_int"]]
         per_int[0] = 255
         per_int[2] = 255
