@@ -172,6 +172,7 @@ class MirParser:
         filepath=None,
         *,
         compass_soln=None,
+        redux_flags="off",
         make_v3_compliant=None,
         make_metadata_compliant=None,
         old_vis_format=None,
@@ -198,6 +199,9 @@ class MirParser:
         compass_soln : str
             Optional argument, specifying the path of COMPASS-derived flagging and
             bandpass gains solutions, which are loaded into the object.
+        redux_flags : str
+            Which of the COMPASS redux's own flags to load with `compass_soln` (see
+            `read_compass_solns`). Default is "off".
         make_v3_compliant : bool
             Outdated keyword, which is no longer used and has no effect.
         make_metadata_compliant : bool
@@ -285,6 +289,7 @@ class MirParser:
             self.read(
                 filepath=filepath,
                 compass_soln=compass_soln,
+                redux_flags=redux_flags,
                 make_v3_compliant=make_v3_compliant,
                 make_metadata_compliant=make_metadata_compliant,
                 old_vis_format=old_vis_format,
@@ -2862,6 +2867,7 @@ class MirParser:
         filepath=None,
         *,
         compass_soln=None,
+        redux_flags="off",
         make_v3_compliant=None,
         make_metadata_compliant=None,
         old_vis_format=None,
@@ -2888,6 +2894,12 @@ class MirParser:
         compass_soln : str
             Optional argument, specifying the path of COMPASS-derived flagging and
             bandpass gains solutions, which are loaded into the object.
+        redux_flags : str
+            Optional argument, specifies which COMPASS-derived flags from the second
+            stage of processing to apply to the data. Options include "off" (no flags
+            applied), "window" (apply window-based flags), "spectral" (apply window
+            and coarse-channel flags), and "all" (all flags, include so-called meta
+            flags). Default is "off", not used of `compass_soln` is not provided.
         make_v3_compliant : bool
             Outdated keyword, which is no longer used and has no effect.
         make_metadata_compliant : bool
@@ -3041,7 +3053,7 @@ class MirParser:
         self.filepath = filepath
 
         # Finally, if we've specified a COMPASS solution, load that now as well.
-        self.read_compass_solns(filename=compass_soln)
+        self.read_compass_solns(filename=compass_soln, redux_flags=redux_flags)
 
         # Set/clear these to start
         self.vis_data = self.raw_data = self.auto_data = None
@@ -4021,7 +4033,7 @@ class MirParser:
         # Now that we've screened the data that we want, update the object appropriately
         self._update_filter(update_data=update_data)
 
-    def _read_compass_solns(self, filename=None) -> dict:
+    def _read_compass_solns(self, filename=None, redux_flags="off") -> dict:
         """
         Read COMPASS-formatted gains and flags.
 
@@ -4033,6 +4045,10 @@ class MirParser:
         ----------
         filename : str
             Name of the file containing the COMPASS flags and gains solutions.
+        redux_flags : str
+            Which of the redux's own flags to add to the per-integration flags,
+            supported options are "off", "window", "spectral", and "all". Default is
+            "off".
 
         Returns
         -------
@@ -4095,6 +4111,11 @@ class MirParser:
         (`staticAntFlagArr`)   antenna-based flags that apply to the whole track.
         `flags/static_base`    ``(Npol, Nbase, Nwin, Nchan // 8)`` uint8, bit-packed
         (`staticBaseFlagArr`)  baseline-based flags that apply to the whole track.
+        `flags/redux/window`   The redux's own flags (0.13 only, read as `redux_flags`
+        `flags/redux/spectral` asks): ``(Nint, Npol, Nbase, Nwin)`` uint8 record flags
+        `flags/redux/meta`     (0 or 1), bit-packed channel flags on `per_int`'s grid,
+         (no equiv in v0.12)   and channels it could not examine, laid out as
+                               `static_ant`.
         ====================== ========================================================
 
         Also read is the root attribute `jypk`, the forward gain (in Jy/K) that COMPASS
@@ -4337,6 +4358,24 @@ class MirParser:
             rx1_arr[:] = [rx_map[rx] for rx in rx1_arr]
             rx2_arr[:] = [rx_map[rx] for rx in rx2_arr]
 
+            # The redux's own flags, each level adding to the ones before it
+            redux_level = ["off", "window", "spectral", "all"].index(redux_flags)
+            if redux_level:
+                redux_win = file["flags/redux/window"][...]
+                redux_spec = file["flags/redux/spectral"]
+            if redux_level > 2:
+                # Channels the redux could not examine, for a record where either
+                # antenna is, in either receiver of its pol (as flag_mask does): from
+                # (Nrx, Nant, ...) to (Npol, Nant, ...), then to (Npol, Nbase, ...).
+                rx_pos, ant_pos = list(rx_arr), list(ant_arr)
+                rx1_idx = [rx_pos.index(rx) for rx in rx1_arr]
+                rx2_idx = [rx_pos.index(rx) for rx in rx2_arr]
+                a1_idx = [ant_pos.index(ant) for ant in a1_arr]
+                a2_idx = [ant_pos.index(ant) for ant in a2_arr]
+                meta_arr = file["flags/redux/meta"][...]
+                meta_arr = meta_arr[rx1_idx] | meta_arr[rx2_idx]
+                meta_arr = meta_arr[:, a1_idx] | meta_arr[:, a2_idx]
+
             # Begin unpacking the "static" flags, which are both baseline and antenna
             # based and persistent across the entire track. Note that the two loops here
             # are used to match the indexing scheme of the flags (so the slowest loop
@@ -4384,6 +4423,13 @@ class MirParser:
                     continue
                 # One integration is one chunk on disk, so grab the chunk for this int.
                 int_flags = flags_dset[idx]
+                if redux_level:
+                    # Window flags cover every channel of the record
+                    int_flags |= redux_win[idx, ..., np.newaxis] * np.uint8(255)
+                if redux_level > 1:
+                    int_flags |= redux_spec[idx]
+                if redux_level > 2:
+                    int_flags |= meta_arr
                 for jdx, (rx1, rx2) in enumerate(zip(rx1_arr, rx2_arr, strict=True)):
                     for kdx, (a1, a2) in enumerate(zip(a1_arr, a2_arr, strict=True)):
                         for ldx, (sb, win) in enumerate(
@@ -4411,7 +4457,9 @@ class MirParser:
 
         return compass_soln_dict
 
-    def read_compass_solns(self, filename=None, load_flags=True, load_bandpass=True):
+    def read_compass_solns(
+        self, filename=None, load_flags=True, load_bandpass=True, redux_flags="off"
+    ):
         """
         Read in COMPASS-formatted bandpass and flagging solutions.
 
@@ -4426,6 +4474,17 @@ class MirParser:
             If set to True, the flags will be read in. Default is True.
         load_bandpass : bool
             If set to True, the bandpass solutions will be read in. Default is True.
+        redux_flags : str
+            Specifies which, if any, of the second-stage COMPASS-derived flags to apply
+            to the data. There are four options:
+                - "off" (no flags applied),
+                - "window" (apply window-based flags),
+                - "spectral" (apply window and coarse-channel flags),
+                - "all" (all flags, including meta flags).
+            Note that these flags are applied on top of the full resolution flags that
+            are already applied to the data, where the "spectral" flags are applied in
+            blocks of 128 channels (i.e., the same amount by which the data are averaged
+            down when performing the second stage of processing). Default is "off".
 
         Raises
         ------
@@ -4449,7 +4508,7 @@ class MirParser:
                 "call unload_data first in order to resolve this error."
             )
 
-        compass_soln_dict = self._read_compass_solns(filename)
+        compass_soln_dict = self._read_compass_solns(filename, redux_flags)
         if compass_soln_dict["jypk"] is not None:
             self.jypk = float(compass_soln_dict["jypk"])
 

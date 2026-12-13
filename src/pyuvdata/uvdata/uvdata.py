@@ -8840,6 +8840,12 @@ class UVData(UVBase):
             Optional argument, specifying the path of COMPASS-derived flagging and
             bandpass gains solutions, which are applied prior to any potential spectral
             averaging (as triggered by using the `rechunk` keyword).
+        redux_flags : str
+            Optional argument, specifies which COMPASS-derived flags from the second
+            stage of processing to apply to the data. Options include "off" (no flags
+            applied), "window" (apply window-based flags), "spectral" (apply window
+            and coarse-channel flags), and "all" (all flags, include so-called meta
+            flags). Default is "off", not used of `compass_soln` is not provided.
         swarm_only : bool
             By default, only SMA SWARM data is loaded. If set to false, this will also
             enable loading of older ASIC data.
@@ -9744,6 +9750,7 @@ class UVData(UVBase):
         pseudo_cont=False,
         rechunk=None,
         compass_soln=None,
+        redux_flags="off",
         swarm_only=True,
         codes_check=True,
         fix_int_dict=False,
@@ -10193,6 +10200,12 @@ class UVData(UVBase):
             Optional argument, specifying the path of COMPASS-derived flagging and
             bandpass gains solutions, which are applied prior to any potential spectral
             averaging (as triggered by using the `rechunk` keyword).
+        redux_flags : str
+            Optional argument, specifies which COMPASS-derived flags from the second
+            stage of processing to apply to the data. Options include "off" (no flags
+            applied), "window" (apply window-based flags), "spectral" (apply window
+            and coarse-channel flags), and "all" (all flags, include so-called meta
+            flags). Default is "off", not used of `compass_soln` is not provided.
         codes_check : bool
             Option to check the cross-check the internal MIR metadata, and deselect
             data without valid matches, useful for automatically handling various data
@@ -10467,6 +10480,7 @@ class UVData(UVBase):
                         pseudo_cont=pseudo_cont,
                         rechunk=rechunk,
                         compass_soln=compass_soln,
+                        redux_flags=redux_flags,
                         swarm_only=swarm_only,
                         codes_check=codes_check,
                         fix_int_dict=fix_int_dict,
@@ -10609,6 +10623,7 @@ class UVData(UVBase):
                             pseudo_cont=pseudo_cont,
                             rechunk=rechunk,
                             compass_soln=compass_soln,
+                            redux_flags=redux_flags,
                             swarm_only=swarm_only,
                             codes_check=codes_check,
                             fix_int_dict=fix_int_dict,
@@ -10915,6 +10930,7 @@ class UVData(UVBase):
                     pseudo_cont=pseudo_cont,
                     rechunk=rechunk,
                     compass_soln=compass_soln,
+                    redux_flags=redux_flags,
                     swarm_only=swarm_only,
                     codes_check=codes_check,
                     fix_int_dict=fix_int_dict,

@@ -134,6 +134,15 @@ def _make_compass_soln(filename, layout, mjd=(59054.69153811,), time_scale="TT")
         file[paths["static_base"]] = static_base
 
         if layout >= (0, 13):
+            # The redux's own flags: chunk 4 whole, channel 1 of every 8, and channels
+            # 0-4095 of ant 4 in RxA and 4096-8191 of ant 1 in RxB
+            window = np.zeros(flag_arr.shape[:-1], dtype=np.uint8)
+            window[..., [3, 7]] = 1
+            file["flags/redux/window"] = window
+            file["flags/redux/spectral"] = np.full_like(flag_arr, 2)
+            file["flags/redux/meta"] = np.zeros((2, 2, 8, 2048), dtype=np.uint8)
+            file["flags/redux/meta"][0, 1, :, :512] = 255
+            file["flags/redux/meta"][1, 0, :, 512:1024] = 255
             file.attrs["time_scale"] = time_scale
             file.attrs["jypk"] = 97.661 / (0.75 * 0.988457)
             for group in ["meta", "calibration", "flags"]:
@@ -650,12 +659,15 @@ def test_compass_flag_bit_order(mir_data: MirParser, compass_soln_copy):
 
 
 @pytest.mark.parametrize(
-    "layout,time_scale",
-    [(layout, "TT") for layout in COMPASS_TEST_VERSIONS] + [((0, 13), "UTC")],
+    "layout,time_scale,redux_flags",
+    [(layout, "TT", "off") for layout in COMPASS_TEST_VERSIONS]
+    + [((0, 13), "UTC", level) for level in ["off", "window", "spectral", "all"]],
     ids=lambda val: "v" + _ver_str(val) if isinstance(val, tuple) else val,
 )
-def test_compass_flag_int_matching(mir_data: MirParser, tmp_path, layout, time_scale):
-    """Test that per-integration flags come from the integration whose time matches."""
+def test_compass_flag_int_matching(
+    mir_data: MirParser, tmp_path, layout, time_scale, redux_flags
+):
+    """Test that per-integration and redux flags come from the matching integration."""
     mjd = mir_data.in_data["mjd"][0]
     if time_scale == "UTC":
         mjd = Time(mjd, format="mjd", scale="tt").utc.mjd
@@ -668,20 +680,34 @@ def test_compass_flag_int_matching(mir_data: MirParser, tmp_path, layout, time_s
         per_int = file[COMPASS_LAYOUTS[layout]["per_int"]]
         per_int[0] = 255
         per_int[2] = 255
+        if layout >= (0, 13):
+            # ...and the redux's flags are only in the middle one.
+            file["flags/redux/window"][::2] = 0
+            file["flags/redux/spectral"][::2] = 0
 
     for entry in mir_data.vis_data.values():
         entry["flags"][:] = False
 
     vis_data = mir_data.vis_data
     mir_data.vis_data = None
-    mir_data.read_compass_solns(filename, load_flags=True, load_bandpass=False)
+    mir_data.read_compass_solns(
+        filename, load_flags=True, load_bandpass=False, redux_flags=redux_flags
+    )
     assert mir_data.jypk == (97.661 / (0.75 * 0.988457) if layout >= (0, 13) else 130.0)
     mir_data.vis_data = vis_data
     mir_data._apply_compass_solns(mir_data.vis_data)
+    level = ["off", "window", "spectral", "all"].index(redux_flags)
     for key, entry in mir_data.vis_data.items():
-        if mir_data.sp_data.get_value("corrchunk", header_key=key) != 0:
-            assert np.all(entry["flags"][::2])
-            assert not np.any(entry["flags"][1::2])
+        chunk = mir_data.sp_data.get_value("corrchunk", header_key=key)
+        if chunk != 0:
+            # The picket fence of per_int, plus the redux's flags at each level
+            exp_flags = np.arange(16384) % 2 == 0
+            exp_flags |= (level > 0) and (chunk == 4)
+            exp_flags[1::8] |= level > 1
+            blhid = mir_data.sp_data.get_value("blhid", header_key=key)
+            rx = mir_data.bl_data.get_value("ant1rx", header_key=blhid)
+            exp_flags[4096 * rx : 4096 * (rx + 1)] |= level > 2
+            assert np.array_equal(entry["flags"], exp_flags)
 
 
 @pytest.mark.parametrize("muck_solns", ["none", "some", "all"])

@@ -247,6 +247,7 @@ class Mir(UVData):
         pseudo_cont=False,
         rechunk=None,
         compass_soln=None,
+        redux_flags="off",
         swarm_only=True,
         codes_check=True,
         fix_int_dict=False,
@@ -268,10 +269,13 @@ class Mir(UVData):
             for file in filepath[1:]:
                 mir_data += MirParser(filepath=file, fix_int_dict=fix_int_dict)
 
-            mir_data.read_compass_solns(filename=compass_soln)
+            mir_data.read_compass_solns(filename=compass_soln, redux_flags=redux_flags)
         else:
             mir_data = MirParser(
-                filepath=filepath, compass_soln=compass_soln, fix_int_dict=fix_int_dict
+                filepath=filepath,
+                compass_soln=compass_soln,
+                redux_flags=redux_flags,
+                fix_int_dict=fix_int_dict,
             )
 
         if fix_tsys is not None:
