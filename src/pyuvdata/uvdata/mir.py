@@ -1185,7 +1185,6 @@ class Mir(UVData):
                     cat_lat=np.median(new_dec[inhid_mask]),
                     cat_frame="icrs",
                     info_source="pyuvdata-generated (OTF)",
-                    raise_warning=False,
                     force_update=True,
                 )
 
