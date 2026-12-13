@@ -10685,6 +10685,21 @@ def test_split_phase_center(hera_uvh5):
     assert temp_cat[cat_id1[0]] == temp_cat[cat_id2[0]]
 
 
+def test_split_phase_center_same_name(hera_uvh5):
+    # Without new_name, the split keeps the name but still gets its own entry.
+    hera_uvh5.phase(lon=0.5, lat=-0.5, cat_name="src")
+    (cat_id1,) = hera_uvh5.phase_center_catalog
+    select_mask = np.isin(hera_uvh5.time_array, np.unique(hera_uvh5.time_array)[::2])
+
+    hera_uvh5.split_phase_center("src", select_mask=select_mask)
+    cat_id2 = hera_uvh5.phase_center_id_array[select_mask][0]
+    assert cat_id2 != cat_id1
+    assert np.all(hera_uvh5.phase_center_id_array[select_mask] == cat_id2)
+    assert np.all(hera_uvh5.phase_center_id_array[~select_mask] == cat_id1)
+    catalog = hera_uvh5.phase_center_catalog
+    assert catalog[cat_id1] == catalog[cat_id2]
+
+
 def test_split_phase_center_downselect(hera_uvh5):
     # Phase the HERA file so that we can play around with it a bit
     hera_uvh5.phase(
