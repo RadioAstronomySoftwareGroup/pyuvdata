@@ -1212,8 +1212,9 @@ def test_read_mir_multi_file_otf(mir_data, sma_mir, tmp_path):
     ref_entry = sma_mir.phase_center_catalog[1]
     old_pos = SkyCoord(ref_entry["cat_lon"], ref_entry["cat_lat"], unit="rad")
     new_pos = SkyCoord(cat_entry["cat_lon"], cat_entry["cat_lat"], unit="rad")
-    new_offsets = [off.arcsec for off in old_pos.spherical_offsets_to(new_pos)]
-    np.testing.assert_allclose(new_offsets, offsets, atol=1)
+    sep = old_pos.separation(new_pos).arcsec
+    pa = old_pos.position_angle(new_pos).rad
+    np.testing.assert_allclose([sep * np.sin(pa), sep * np.cos(pa)], offsets, atol=1)
 
     # The apparent coordinates match the new phase center, and the visibilities have
     # been rotated to it, following the change in w

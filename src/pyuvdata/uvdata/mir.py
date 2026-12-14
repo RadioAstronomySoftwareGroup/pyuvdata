@@ -7,9 +7,8 @@ import contextlib
 import os
 import warnings
 
-import astropy.units as u
 import numpy as np
-from astropy.coordinates import SkyCoord, angular_separation
+from astropy.coordinates import angular_separation
 from astropy.time import Time
 from docstring_parser import DocstringStyle
 
@@ -1123,11 +1122,19 @@ class Mir(UVData):
                 telescope_loc=self.telescope.location,
             )
 
-            off_coord = SkyCoord(
-                icrs_ra, icrs_dec, unit="rad", frame="icrs"
-            ).spherical_offsets_by(off_ra * u.arcsec, off_dec * u.arcsec)
-            new_ra = off_coord.ra.rad
-            new_dec = off_coord.dec.rad
+            # Rotate the offsets onto the sky by hand.
+            xyz = utils.phasing.polar2_to_cart3(
+                lon_array=np.deg2rad(off_ra / 3600),
+                lat_array=np.deg2rad(off_dec / 3600),
+            )
+            xyz = utils.phasing._rotate_two_axis(
+                xyz.T[:, :, None],
+                rot_amount1=-icrs_dec,
+                rot_amount2=icrs_ra,
+                rot_axis1=1,
+                rot_axis2=2,
+            )
+            new_ra, new_dec = utils.phasing.cart3_to_polar2(xyz[:, :, 0].T)
 
             new_app_ra, new_app_dec = utils.phasing.transform_icrs_to_app(
                 time_array=self.time_array,
