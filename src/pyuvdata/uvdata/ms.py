@@ -328,7 +328,7 @@ class MS(UVData):
         # TODO: If/when UVData objects can store visibility noise estimates, update
         # the code below to capture those.
         ms.putcol("WEIGHT", temp_weights)
-        # Need zeros to avoid an unit'd array
+        # Need zeros to avoid an uninitialized array
         temp_sigma = np.zeros_like(temp_weights)
         np.power(temp_weights, -0.5, where=(temp_weights != 0), out=temp_sigma)
         ms.putcol("SIGMA", temp_sigma)
