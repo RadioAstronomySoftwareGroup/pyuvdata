@@ -92,10 +92,10 @@ See our [issue log](https://github.com/RadioAstronomySoftwareGroup/pyuvdata/issu
 for a full list.
 
 ## Community Guidelines
-Contributions to this package to add new file formats or address any of the
+Contributions to this package to add new features or address any of the
 issues in the [issue log](https://github.com/RadioAstronomySoftwareGroup/pyuvdata/issues)
-are very welcome, as are bug reports and feature requests.
-Please see our [guide on contributing](.github/CONTRIBUTING.md)
+are very welcome, as are bug reports and feature requests. New contributors should
+review our [guide on contributing](.github/CONTRIBUTING.md).
 
 # Telescopes
 pyuvdata has been used with data from the following telescopes. If you use it on

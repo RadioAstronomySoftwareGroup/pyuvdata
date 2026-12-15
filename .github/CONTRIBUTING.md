@@ -4,23 +4,26 @@ Thank you for considering contributing to pyuvdata! It's our community of users
 and contributors that makes pyuvdata powerful and relevant.
 
 pyuvdata is an open source project, driven by our community of users and contributors.
+Because pyuvdata is used to support many scientific results, transparency and human
+understandability are paramount, so any code contributions need to be understandable
+to pyuvdata maintainers. We have a [policy on generative AI use](../docs/ai_policy.md) and a
+[code of conduct](../CODE_OF_CONDUCT.md) which we expect all contributors to follow.
+
+We strongly encourage contributions from people that use pyuvdata or actively
+develop related scientific Python packages. We look forward to hearing from you
+and growing the pyuvdata community!
+
 There are many ways to contribute, including writing tutorials, improving the
 documentation, submitting bug reports and feature requests or writing code which
 can be incorporated into pyuvdata itself. Following the guidelines and patterns
 suggested below helps us maintain a high quality code base and review your
 contributions faster.
 
-We strongly encourage contributions from people that use pyuvdata or actively
-develop related scientific Python packages. We look forward to hearing from you
-and growing the pyuvdata community!
-
-If you are interested in contributing code via a pull request for the first time,
-please engage with us on an issue related to the code you'd like to contribute
-first. You should introduce yourself and explain how you use pyuvdata in your work
-and how the issue affects your workflow.
-
-Please note we have a [policy on generative AI use](../docs/ai_policy.md) and a
-[code of conduct](../CODE_OF_CONDUCT.md) which we expect all contibutors to follow.
+If you are a first time contributor, do not create a pull request without engaging
+with us first on an issue related to the code you'd like to contribute. If an
+issue doesn't yet exist, please create one explaining the problem. You should
+introduce yourself and explain how you use pyuvdata in your work and how the
+issue affects your workflow.
 
 ## How to report a bug
 First check the issues to see if your bug already exists. Feel free to comment
