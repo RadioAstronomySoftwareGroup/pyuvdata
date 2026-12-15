@@ -616,6 +616,13 @@ class UVFlag(UVBase):
         """Determine if this object has had pols collapsed."""
         return bool(isinstance(self.polarization_array.item(0), str))
 
+    @classmethod
+    def new(cls, *, mode="metric", waterfall=False, **kwargs):
+        """Initialize a new UVFlag object from scratch."""
+        uvd = UVData.new(empty=False, **kwargs)
+
+        return cls(uvd, mode=mode, waterfall=waterfall)
+
     def _check_pol_state(self):
         if self.pol_collapsed:
             # collapsed pol objects have a different type for
@@ -3471,7 +3478,7 @@ class UVFlag(UVBase):
             )
 
         self.Nfreqs = indata.Nfreqs
-        self.polarization_array = copy.deepcopy(indata.polarization_array)
+        self.polarization_array = np.array(indata.polarization_array)
         self.Npols = indata.Npols
         self.Ntimes = indata.Ntimes
         self.channel_width = copy.deepcopy(indata.channel_width)
@@ -3479,8 +3486,8 @@ class UVFlag(UVBase):
         self._set_telescope_requirements()
 
         self.Nspws = indata.Nspws
-        self.spw_array = copy.deepcopy(indata.spw_array)
-        self.flex_spw_id_array = copy.deepcopy(indata.flex_spw_id_array)
+        self.spw_array = np.array(indata.spw_array)
+        self.flex_spw_id_array = np.array(indata.flex_spw_id_array)
 
         if waterfall:
             self._set_type_waterfall()
@@ -3491,7 +3498,7 @@ class UVFlag(UVBase):
                 self.history += self.pyuvdata_version_str
 
             self.time_array, ri = np.unique(indata.time_array, return_index=True)
-            self.freq_array = copy.deepcopy(indata.freq_array)
+            self.freq_array = np.array(indata.freq_array)
             self.lst_array = indata.lst_array[ri]
             if copy_flags:
                 raise NotImplementedError(
@@ -3514,18 +3521,18 @@ class UVFlag(UVBase):
             ):
                 self.history += self.pyuvdata_version_str
 
-            self.baseline_array = copy.deepcopy(indata.baseline_array)
+            self.baseline_array = np.array(indata.baseline_array)
             self.Nbls = indata.Nbls
             self.Nblts = indata.Nblts
-            self.ant_1_array = copy.deepcopy(indata.ant_1_array)
-            self.ant_2_array = copy.deepcopy(indata.ant_2_array)
+            self.ant_1_array = np.array(indata.ant_1_array)
+            self.ant_2_array = np.array(indata.ant_2_array)
             self.Nants_data = indata.Nants_data
-            self.time_array = copy.deepcopy(indata.time_array)
-            self.lst_array = copy.deepcopy(indata.lst_array)
-            self.freq_array = copy.deepcopy(indata.freq_array)
+            self.time_array = np.array(indata.time_array)
+            self.lst_array = np.array(indata.lst_array)
+            self.freq_array = np.array(indata.freq_array)
 
             if copy_flags:
-                self.flag_array = copy.deepcopy(indata.flag_array)
+                self.flag_array = np.array(indata.flag_array)
                 self.history += (
                     " Flags copied from " + str(indata.__class__) + " object."
                 )
@@ -3627,18 +3634,18 @@ class UVFlag(UVBase):
             )
 
         self.Nfreqs = indata.Nfreqs
-        self.polarization_array = copy.deepcopy(indata.jones_array)
+        self.polarization_array = np.array(indata.jones_array)
         self.Npols = indata.Njones
         self.Ntimes = indata.Ntimes
-        self.time_array = copy.deepcopy(indata.time_array)
-        self.lst_array = copy.deepcopy(indata.lst_array)
+        self.time_array = np.array(indata.time_array)
+        self.lst_array = np.array(indata.lst_array)
         self.channel_width = copy.deepcopy(indata.channel_width)
         self.telescope = indata.telescope.copy()
         self._set_telescope_requirements()
 
         self.Nspws = indata.Nspws
-        self.spw_array = copy.deepcopy(indata.spw_array)
-        self.flex_spw_id_array = copy.deepcopy(indata.flex_spw_id_array)
+        self.spw_array = np.array(indata.spw_array)
+        self.flex_spw_id_array = np.array(indata.flex_spw_id_array)
 
         if waterfall:
             self._set_type_waterfall()
@@ -3648,7 +3655,7 @@ class UVFlag(UVBase):
             ):
                 self.history += self.pyuvdata_version_str
 
-            self.freq_array = copy.deepcopy(indata.freq_array)
+            self.freq_array = np.array(indata.freq_array)
             if copy_flags:
                 raise NotImplementedError(
                     "Cannot copy flags when "
@@ -3670,12 +3677,12 @@ class UVFlag(UVBase):
                 self.history, self.pyuvdata_version_str
             ):
                 self.history += self.pyuvdata_version_str
-            self.ant_array = copy.deepcopy(indata.ant_array)
+            self.ant_array = np.array(indata.ant_array)
             self.Nants_data = len(self.ant_array)
-            self.freq_array = copy.deepcopy(indata.freq_array)
+            self.freq_array = np.array(indata.freq_array)
 
             if copy_flags:
-                self.flag_array = copy.deepcopy(indata.flag_array)
+                self.flag_array = np.array(indata.flag_array)
                 self.history += (
                     " Flags copied from " + str(indata.__class__) + " object."
                 )
