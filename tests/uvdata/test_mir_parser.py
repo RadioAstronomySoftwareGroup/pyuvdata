@@ -1450,6 +1450,52 @@ def test_flag_shadowed_antennas(mir_data: MirParser):
     assert np.all(mir_data.sp_data["flags"] & 131072)
 
 
+@pytest.mark.parametrize(
+    "source_pos,dds_pos,filever,bad_inhid",
+    [
+        [[0, 0, 0], [0, 0, 0], "3", []],  # One source, where the DDS does not change
+        [[0, 1, 2], [0, 1, 2], "3", []],  # DDS follows the source
+        [[0, 1, 1], [0, 0, 1], "3", [2]],  # DDS is late
+        [[0, 1, 2], [0, 0, 0], "3", [2, 3]],  # DDS is stuck
+        [[0, 1, 0], [0, 0, 0], "3", [2, 3]],  # Still stuck once back on the source
+        [[0, 1, 0], [0, 0, 1e-6], "3", [2]],  # No longer stuck once set again
+        [[0, 0.1, 0], [0, 0, 0], "3", []],  # Too small of a move (e.g., a mosaic)
+        [[0, 0, 0], [0, None, 0], "3", [2]],  # DDS has no position
+        [[0, 1, 2], [0, 0, 0], "2", []],  # DDS position not recorded
+    ],
+)
+def test_flag_dds_mismatch(
+    mir_data_two_int: MirParser, source_pos, dds_pos, filever, bad_inhid
+):
+    """Check flagging of the DDS server, w/ offsets in degrees per integration."""
+    mir_data = mir_data_two_int
+    # Add a third integration
+    for attr in [mir_data.in_data, mir_data.eng_data]:
+        new_attr = attr.copy()
+        new_attr._data = new_attr._data[new_attr._data["inhid"] == 2]
+        new_attr._data["inhid"] = 3
+        attr._data = np.concatenate([attr._data, new_attr._data])
+        attr._mask = np.ones(len(attr._data), dtype=bool)
+        attr._set_header_key_index_dict()
+    mir_data.sp_data._data["inhid"][::4] = 3
+    mir_data.sp_data._set_header_key_index_dict()
+
+    in_data = mir_data.in_data._data
+    in_data["decr"] += np.radians(source_pos)
+    in_data["adec"] += np.radians([0 if pos is None else pos for pos in dds_pos])
+    for field in ["ara", "adec"]:
+        in_data[field][[pos is None for pos in dds_pos]] = 0
+    codes = mir_data.codes_data._data
+    codes["code"][codes["v_name"] == "filever"] = filever
+
+    msg = "spectral records flagged due to the DDS server not following the source."
+    with check_warnings(UserWarning if bad_inhid else None, msg if bad_inhid else None):
+        mir_data.flag_dds_mismatch()
+    is_bad = np.isin(mir_data.sp_data["inhid"], bad_inhid)
+    assert set(bad_inhid).issubset(mir_data.sp_data["inhid"])
+    assert np.array_equal((mir_data.sp_data["flags"] & 8) != 0, is_bad)
+
+
 def test_flag_bad_records(mir_data_two_int: MirParser):
     mir_data = mir_data_two_int
     with check_warnings(None):

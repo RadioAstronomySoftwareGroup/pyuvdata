@@ -5669,9 +5669,63 @@ class MirParser:
             "records flagged due to baseline length."
         )
 
+    def flag_dds_mismatch(self, min_sep=10.0):
+        """
+        Flag data taken while the DDS server was not following the observed source.
+
+        The fringe rates and delays are calculated based on apparent RA/Dec (stored as
+        "ara" and "adec", respectively), though when the server goes offline, these
+        values stop updating. These flags catch that, and flag the affected integrations
+        with bit 3 (SFLAG_COORD_MISMATCH) for the affected integrations. Note that
+        nothing is flagged for files prior to v3, where the position of the DDS
+        server was not recorded.
+
+        Parameters
+        ----------
+        min_sep : float
+            Minimum change in position between integrations for the source to count as
+            having moved. Default is 10, units are arcminutes.
+        """
+        if (
+            "filever" not in self.codes_data.get_code_names()
+            or int(self.codes_data["filever"][0]) < 3
+        ):
+            return
+
+        import erfa
+
+        rar, decr, ara, adec = self.in_data[["rar", "decr", "ara", "adec"]]
+        is_same = np.append(False, (np.diff(ara) == 0) & (np.diff(adec) == 0))
+        source_sep = erfa.seps(rar[:-1], decr[:-1], rar[1:], decr[1:])
+        is_moved = np.append(False, source_sep > np.radians(min_sep / 60.0))
+
+        # Once stuck, the server stays so until the recorded position changes (even if
+        # back on the original source), so look for any moves since it last did so.
+        n_moves = np.cumsum(is_same & is_moved)
+        last_update = np.maximum.accumulate(np.where(is_same, 0, np.arange(len(ara))))
+        mask = (n_moves > n_moves[last_update]) | ((ara == 0) & (adec == 0))
+        if not mask.any():
+            return
+
+        bad_sphid = self.sp_data.get_header_keys(
+            where=("inhid", "eq", self.in_data["inhid"][mask])
+        )
+
+        # Bitwise OR bit 3 (SFLAG_COORD_MISMATCH online) for bad inhid records
+        self.sp_data.set_value(
+            "flags",
+            self.sp_data.get_value("flags", header_key=bad_sphid) | 8,
+            header_key=bad_sphid,
+        )
+        warnings.warn(
+            f"{len(bad_sphid)} of {len(self.sp_data)} spectral records flagged due to "
+            "the DDS server not following the source."
+        )
+
     def flag_bad_records(self):
         """Flag bad records in the data set."""
         # Set them bits! Everything gets marked in
         self.flag_shadowed_antennas()
         self.flag_time_order()
         self.flag_uvw_coords()
+        self.flag_dds_mismatch()
