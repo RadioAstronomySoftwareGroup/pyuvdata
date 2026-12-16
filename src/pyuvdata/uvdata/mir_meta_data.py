@@ -3648,7 +3648,7 @@ class MirCodesData(MirMetaData):
                 # This will return a dict that maps code string -> indexing value and
                 # indexing value -> code string for a given code type.
                 codes, icodes = self.get_codes(vname, return_icode=True)
-                other_dict = other[vname]
+                other_dict = other.get_codes(vname, return_dict=True)
 
                 # Start the process of re-indexing the "icode" values
                 last_idx = max(k for k in other_dict if not isinstance(k, str)) + 1
