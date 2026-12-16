@@ -3641,6 +3641,7 @@ class UVFlag(UVBase):
         indata,
         *,
         mode="metric",
+        provenance="",
         copy_flags=False,
         waterfall=False,
         history="",
@@ -3658,6 +3659,9 @@ class UVFlag(UVBase):
         mode : {"metric", "flag"}, optional
             The mode determines whether the object has a floating point metric_array
             or a boolean flag_array.
+        provenance : str or array-like of str, optional
+            String specifying the provenance of the metric/flag array(s). Passing in an
+            arraylike of str internally sets the UVFlag object in "multi" mode.
         copy_flags : bool, optional
             Whether to copy flags from indata to new UVFlag object
         waterfall : bool, optional
@@ -3700,6 +3704,9 @@ class UVFlag(UVBase):
                 + (", ").join(self._mode.acceptable_vals)
             )
 
+        self.provenance = provenance
+        self._set_provenance()
+
         self.Nfreqs = indata.Nfreqs
         self.polarization_array = np.array(indata.jones_array)
         self.Npols = indata.Njones
@@ -3730,12 +3737,7 @@ class UVFlag(UVBase):
                     "from UVData or UVCal."
                 )
             else:
-                if self.mode == "flag":
-                    self.flag_array = np.zeros(
-                        (self.Ntimes, self.Nfreqs, self.Npols), np.bool_
-                    )
-                elif self.mode == "metric":
-                    self.metric_array = np.zeros((self.Ntimes, self.Nfreqs, self.Npols))
+                self._init_mode_array(shape=(self.Ntimes, self.Nfreqs, self.Npols))
 
         else:
             self._set_type_antenna()
@@ -3749,21 +3751,25 @@ class UVFlag(UVBase):
             self.freq_array = np.array(indata.freq_array)
 
             if copy_flags:
-                self.flag_array = np.array(indata.flag_array)
-                self.history += (
-                    " Flags copied from " + str(indata.__class__) + " object."
-                )
-                if self.mode == "metric":
-                    warnings.warn(
-                        'Copying flags to type=="antenna" results in mode=="flag".'
+                if not self.multi:
+                    self.flag_array = np.array(indata.flag_array)
+                    self.history += (
+                        " Flags copied from " + str(indata.__class__) + " object."
                     )
-                    self._set_mode_flag()
+                    if self.mode == "metric":
+                        warnings.warn(
+                            'Copying flags to type=="antenna" results in mode=="flag".'
+                        )
+                        self._set_mode_flag()
+                else:  # self.multi
+                    raise NotImplementedError(
+                        "TODO: UVCal cannot currently save multiple flag arrays."
+                    )
+
             else:
-                array_shape = (self.Nants_data, self.Nfreqs, self.Ntimes, self.Npols)
-                if self.mode == "flag":
-                    self.flag_array = np.zeros(array_shape, dtype=np.bool_)
-                elif self.mode == "metric":
-                    self.metric_array = np.zeros(array_shape, dtype=np.float64)
+                self._init_mode_array(
+                    shape=(self.Nants_data, self.Nfreqs, self.Ntimes, self.Npols)
+                )
 
         if self.mode == "metric":
             self.weights_array = np.ones(self.metric_array.shape)
