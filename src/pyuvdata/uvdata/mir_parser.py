@@ -259,6 +259,7 @@ class MirParser:
         self._stored_masks = {}
 
         self.filepath = ""
+        self._git_hash = {}
         self._file_dict = {}
         self._sp_dict = {}
         self._ac_dict = {}
@@ -2862,6 +2863,39 @@ class MirParser:
         # operations, since we don't want reset to clear them out.
         self.ac_data._stored_values = {}
 
+    @staticmethod
+    def _read_git_hash(filepath) -> dict:
+        """
+        Read the "gitHash" file of a Mir data set (@staticmethod).
+
+        The file lists the builds of the online software (e.g., dataCatcher) used to
+        record the data, with one hash per server.
+
+        Parameters
+        ----------
+        filepath : str
+            Path of the directory containing the Mir data set.
+
+        Returns
+        -------
+        git_hash : dict
+            Dictionary with the names of the programs as keys, and their git hashes
+            (as strings) as values (with None for those without a valid hash).
+        """
+        git_hash = {}
+        with (
+            contextlib.suppress(FileNotFoundError),
+            open(os.path.join(filepath, "gitHash"), errors="replace") as file,
+        ):
+            for line in file:
+                name, _, value = (item.strip() for item in line.partition(":"))
+                # Make sure the value is a valid git hash (40 hex characters).
+                is_hash = len(value) == 40 and set(value) <= set("0123456789abcdef")
+                if name:
+                    git_hash[name] = value if is_hash else None
+
+        return git_hash
+
     def read(
         self,
         filepath=None,
@@ -3051,6 +3085,7 @@ class MirParser:
 
         self._file_dict = {filepath: file_dict}
         self.filepath = filepath
+        self._git_hash = self._read_git_hash(filepath)
 
         # Finally, if we've specified a COMPASS solution, load that now as well.
         self.read_compass_solns(filename=compass_soln, redux_flags=redux_flags)
@@ -3263,6 +3298,14 @@ class MirParser:
 
         if self._has_auto:
             self._write_auto_data(filepath, append_data=append_data, raise_err=False)
+
+        # Carry along the builds of the online software that recorded the data
+        if self._git_hash:
+            with open(os.path.join(filepath, "gitHash"), "w") as file:
+                file.writelines(
+                    f"{name}:\t{value or ''}\n"
+                    for name, value in self._git_hash.items()
+                )
 
     @staticmethod
     def _rechunk_data(
@@ -3742,6 +3785,12 @@ class MirParser:
             new_obj = self if inplace else self.copy()
             new_obj.jypk = other.jypk
             new_obj.filepath += ";" + other.filepath
+            # Only keep the builds that both sets of data were recorded with
+            new_obj._git_hash = {
+                name: value
+                for name, value in self._git_hash.items()
+                if (name, value) in other._git_hash.items()
+            }
             new_obj._stored_masks = {}
 
             # Start combining the metadata

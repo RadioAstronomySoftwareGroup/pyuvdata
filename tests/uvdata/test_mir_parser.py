@@ -2521,6 +2521,42 @@ def test_add_concat_warn(mir_data, tmp_path, move_ants):
     )
 
 
+def test_git_hash(mir_data: MirParser, tmp_path):
+    """Verify that the builds in the gitHash file are read, written, and combined."""
+    filepath = os.path.join(tmp_path, "test_git_hash")
+    git_hash = {"dataCatcher": "0123456789abcdef" * 2 + "01234567", "setLO": None}
+
+    # The test data set was recorded before there was such a file
+    assert mir_data._git_hash == {}
+    mir_data._git_hash = git_hash.copy()
+    with check_warnings(UserWarning, "Writing out raw data with tsys applied."):
+        mir_data.write(filepath)
+
+    # Entries without a valid hash are as found in files from 2018 through 2022
+    with open(os.path.join(filepath, "gitHash")) as file:
+        assert file.read() == f"dataCatcher:\t{git_hash['dataCatcher']}\nsetLO:\t\n"
+    with open(os.path.join(filepath, "gitHash"), "a") as file:
+        file.write("setLO:\t\t`git rev-parse HEAD`\ndDSServer:\t`1J\n\n")
+
+    with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
+        mir_copy = MirParser(filepath)
+    assert mir_copy._git_hash == {**git_hash, "dDSServer": None}
+    assert mir_copy.copy()._git_hash == mir_copy._git_hash
+    assert mir_copy != mir_data
+
+    mir_data._git_hash["dataCatcher"] = None
+    with check_warnings(
+        UserWarning,
+        [
+            "Duplicate metadata found for the following attributes",
+            "These two objects contain data taken at the exact same time",
+            "Both objects do not have auto-correlation data.",
+        ],
+    ):
+        mir_copy.__iadd__(mir_data, force=True, merge=False)
+    assert mir_copy._git_hash == {"setLO": None}
+
+
 def test_add_concat(mir_data, tmp_path):
     filepath = os.path.join(tmp_path, "add_concat")
 
