@@ -144,6 +144,9 @@ class UVFlag(UVBase):
     mode : {"metric", "flag"}, optional
         The mode determines whether the object has a floating point metric_array
         or a boolean flag_array.
+    provenance : str or array-like of str, optional
+        String specifying the provenance of the metric/flag array(s). Passing in a
+        list of str internally sets the UVFlag object in "multi" mode.
     copy_flags : bool, optional
         Whether to copy flags from indata to new UVFlag object
     waterfall : bool, optional
@@ -186,6 +189,7 @@ class UVFlag(UVBase):
         indata=None,
         *,
         mode="metric",
+        provenance="",
         copy_flags=False,
         waterfall=False,
         history="",
@@ -208,6 +212,20 @@ class UVFlag(UVBase):
             form="str",
             expected_type=str,
             acceptable_vals=["metric", "flag"],
+        )
+
+        desc = (
+            "String or list of strings indicating the provenance of "
+            "the object's flag/metric array(s). "
+            "Optional; defaults to an empty string."
+        )
+        self._provenance = uvp.UVParameter(
+            "provenance",
+            description=desc,
+            expected_type=str,
+            form="str",
+            value=provenance,
+            required=False,
         )
 
         desc = (
@@ -500,6 +518,9 @@ class UVFlag(UVBase):
         # set the appropriate telescope attributes as required
         self._set_telescope_requirements()
 
+        # set provenance attributes
+        self._set_provenance()
+
         self.history = ""  # Added to at the end
 
         self.label = ""  # Added to at the end
@@ -507,6 +528,7 @@ class UVFlag(UVBase):
             self.__init__(
                 indata[0],
                 mode=mode,
+                provenance=provenance,
                 copy_flags=copy_flags,
                 waterfall=waterfall,
                 history=history,
@@ -520,6 +542,7 @@ class UVFlag(UVBase):
                     fobj = UVFlag(
                         i,
                         mode=mode,
+                        provenance=provenance,
                         copy_flags=copy_flags,
                         waterfall=waterfall,
                         history=history,
@@ -551,6 +574,7 @@ class UVFlag(UVBase):
             self.from_uvdata(
                 indata,
                 mode=mode,
+                provenance=provenance,
                 copy_flags=copy_flags,
                 waterfall=waterfall,
                 history=history,
@@ -564,6 +588,7 @@ class UVFlag(UVBase):
             self.from_uvcal(
                 indata,
                 mode=mode,
+                provenance=provenance,
                 copy_flags=copy_flags,
                 waterfall=waterfall,
                 history=history,
@@ -617,11 +642,11 @@ class UVFlag(UVBase):
         return bool(isinstance(self.polarization_array.item(0), str))
 
     @classmethod
-    def new(cls, *, mode="metric", waterfall=False, **kwargs):
+    def new(cls, *, mode="metric", provenance="", waterfall=False, **kwargs):
         """Initialize a new UVFlag object from scratch."""
         uvd = UVData.new(empty=False, **kwargs)
 
-        return cls(uvd, mode=mode, waterfall=waterfall)
+        return cls(uvd, mode=mode, provenance=provenance, waterfall=waterfall)
 
     def _check_pol_state(self):
         if self.pol_collapsed:
@@ -644,19 +669,55 @@ class UVFlag(UVBase):
         if self.weights_square_array is not None:
             self.weights_square_array = None
 
-        return
-
     def _set_mode_metric(self):
         """Set the mode and required parameters consistent with a metric object."""
         self.mode = "metric"
         self._flag_array.required = False
         self._metric_array.required = True
         self._weights_array.required = True
-
         if self.weights_array is None and self.metric_array is not None:
             self.weights_array = np.ones_like(self.metric_array, dtype=float)
 
-        return
+    def _set_provenance(self):
+        """Set multi state and data array expected types from provenance."""
+        float_type = uvp._get_generic_type(float)
+        bool_type = uvp._get_generic_type(bool)
+
+        if self.provenance is None or isinstance(self.provenance, str):
+            self.multi = False
+            self.Nflags = 1
+            self._provenance.form = "str"
+            self._provenance.strict_type = True
+            self._metric_array.expected_type = float_type
+            self._flag_array.expected_type = bool_type
+        else:  # Here: metric_array and flag_array are recarrays
+            self.multi = True
+            self.Nflags = len(self.provenance)
+            self._provenance.form = (self.Nflags,)
+            self._provenance.strict_type = False
+            self._metric_array.expected_type = [float_type] * self.Nflags
+            self._flag_array.expected_type = [bool_type] * self.Nflags
+
+    def _init_mode_array(self, shape):
+        """Initialize a zeroed flag_array or metric_array of the given shape.
+
+        Multi objects get a recarray with one column per provenance entry.
+        """
+        if self.mode == "flag":
+            dtype = np.bool_
+        else:
+            dtype = np.float64
+
+        if self.multi:
+            columns = [(name, dtype) for name in self.provenance]
+            array = np.zeros(shape, dtype=columns).view(np.recarray)
+        else:
+            array = np.zeros(shape, dtype=dtype)
+
+        if self.mode == "flag":
+            self.flag_array = array
+        else:
+            self.metric_array = array
 
     def _set_type_antenna(self):
         """Set the type and required properties consistent with an antenna object."""
@@ -762,6 +823,7 @@ class UVFlag(UVBase):
         """
         self._set_telescope_requirements()
         self._check_pol_state()
+        self._set_provenance()
 
         # first run the basic check from UVBase
         super().check(
@@ -841,7 +903,7 @@ class UVFlag(UVBase):
 
         Useful when changing type or mode or to save memory.
         Will set all non-required attributes to None, except feed_array, feed_angle,
-        extra_keywords, weights_square_array and filename.
+        extra_keywords, weights_square_array, filename, and provenance.
 
         """
         optional_attrs_to_keep = [
@@ -857,6 +919,7 @@ class UVFlag(UVBase):
             "weights_square_array",
             "extra_keywords",
             "filename",
+            "provenance",
         ]
         for p in self:
             attr = getattr(self, p)
@@ -3424,6 +3487,7 @@ class UVFlag(UVBase):
         indata,
         *,
         mode="metric",
+        provenance="",
         copy_flags=False,
         waterfall=False,
         history="",
@@ -3441,6 +3505,9 @@ class UVFlag(UVBase):
         mode : {"metric", "flag"}, optional
             The mode determines whether the object has a floating point metric_array
             or a boolean flag_array.
+        provenance : str or array-like of str, optional
+            String specifying the provenance of the metric/flag array(s). Passing in an
+            arraylike of str internally sets the UVFlag object in "multi" mode.
         copy_flags : bool, optional
             Whether to copy flags from indata to new UVFlag object
         waterfall : bool, optional
@@ -3477,6 +3544,9 @@ class UVFlag(UVBase):
                 + (", ").join(self._mode.acceptable_vals)
             )
 
+        self.provenance = provenance
+        self._set_provenance()
+
         self.Nfreqs = indata.Nfreqs
         self.polarization_array = np.array(indata.polarization_array)
         self.Npols = indata.Npols
@@ -3506,12 +3576,7 @@ class UVFlag(UVBase):
                     "UVData or UVCal."
                 )
             else:
-                if self.mode == "flag":
-                    self.flag_array = np.zeros(
-                        (self.Ntimes, self.Nfreqs, self.Npols), np.bool_
-                    )
-                elif self.mode == "metric":
-                    self.metric_array = np.zeros((self.Ntimes, self.Nfreqs, self.Npols))
+                self._init_mode_array(shape=(self.Ntimes, self.Nfreqs, self.Npols))
 
         else:
             self._set_type_baseline()
@@ -3532,21 +3597,23 @@ class UVFlag(UVBase):
             self.freq_array = np.array(indata.freq_array)
 
             if copy_flags:
-                self.flag_array = np.array(indata.flag_array)
-                self.history += (
-                    " Flags copied from " + str(indata.__class__) + " object."
-                )
-                if self.mode == "metric":
-                    warnings.warn(
-                        'Copying flags to type=="baseline" results in mode=="flag".'
+                if not self.multi:
+                    self.flag_array = np.array(indata.flag_array)
+                    self.history += (
+                        " Flags copied from " + str(indata.__class__) + " object."
                     )
-                    self._set_mode_flag()
+                    if self.mode == "metric":
+                        warnings.warn(
+                            'Copying flags to type=="baseline" results in mode=="flag".'
+                        )
+                        self._set_mode_flag()
+                else:  # self.multi
+                    raise NotImplementedError(
+                        "TODO: UVData cannot currently save multiple flag arrays."
+                    )
+
             else:
-                array_shape = (self.Nblts, self.Nfreqs, self.Npols)
-                if self.mode == "flag":
-                    self.flag_array = np.zeros(array_shape, dtype=np.bool_)
-                elif self.mode == "metric":
-                    self.metric_array = np.zeros(array_shape, dtype=np.float64)
+                self._init_mode_array(shape=(self.Nblts, self.Nfreqs, self.Npols))
 
         self.filename = indata.filename
         self._filename.form = indata._filename.form
