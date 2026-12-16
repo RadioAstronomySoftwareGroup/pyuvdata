@@ -250,6 +250,7 @@ class Mir(UVData):
         swarm_only=True,
         codes_check=True,
         fix_int_dict=False,
+        mir_hook=None,
         metadata_only=False,
         run_check=True,
         check_extra=True,
@@ -264,9 +265,12 @@ class Mir(UVData):
         # We want to sure that the mir file is v3 compliant, since correctly filling
         # values into a UVData object depends on that.
         if isinstance(filepath, list):
-            mir_data = MirParser(filepath=filepath[0], fix_int_dict=fix_int_dict)
-            for file in filepath[1:]:
-                mir_data += MirParser(filepath=file, fix_int_dict=fix_int_dict)
+            mir_data = None
+            for file in filepath:
+                next_data = MirParser(filepath=file, fix_int_dict=fix_int_dict)
+                if mir_hook is not None:
+                    mir_hook(next_data)
+                mir_data = next_data if mir_data is None else (mir_data + next_data)
 
             mir_data.read_compass_solns(filename=compass_soln, redux_flags=redux_flags)
         else:
@@ -276,6 +280,8 @@ class Mir(UVData):
                 redux_flags=redux_flags,
                 fix_int_dict=fix_int_dict,
             )
+            if mir_hook is not None:
+                mir_hook(mir_data)
 
         if fix_tsys is not None:
             for rx, antennas in fix_tsys.items():
@@ -594,6 +600,9 @@ class Mir(UVData):
                 pol_split_tuning = not (
                     loa_chunks.issubset(lob_chunks) or lob_chunks.issubset(loa_chunks)
                 )
+                # Grab the pol code for the second receiver if tunings are split
+                if pol_split_tuning:
+                    rxb_pol_code = pol_arr[rxb_mask][0]
 
         if pol_split_tuning and allow_flex_pol:
             # If we have a split tuning that, that means we can take advantage of
@@ -644,11 +653,13 @@ class Mir(UVData):
             # can produce multiple spectral windows (e.g., LSB/USB). The scheme below
             # will negate the corr band number if LSB, will set the corr band number to
             # 255 if the values arise from the pseudo-wideband values, and will add 512
-            # if the pols are split-tuned. This scheme, while a little funky, guarantees
-            # that each unique freq range has its own spectral window number.
+            # for the second pol if the receivers are split-tuned. This scheme, while a
+            # little funky, guarantees that each unique freq range has its own spectral
+            # window number.
             spw_id = 255 if (spdx[0] == 0) else spdx[0]
             spw_id *= (-1) ** (1 + spdx[1])
-            spw_id += 512 if (pol_split_tuning and spdx[2] == 1) else 0
+            # Note that rxb_pol_code only matters if pol_split_tuning is True.
+            spw_id += 512 if (pol_split_tuning and spdx[2] == rxb_pol_code) else 0
 
             # Select the appropriate entries inside of sp_data
             data_mask = spdx_check == idx

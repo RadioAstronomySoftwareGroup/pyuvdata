@@ -726,6 +726,92 @@ def test_pol_codes_v8(mir_data, ipol, ndrop, dropped, pols):
     assert sorted(set(utils.polnum2str(pol_arr))) == pols
 
 
+@pytest.mark.filterwarnings("ignore:> 25 ms errors detected reading in LST values")
+@pytest.mark.filterwarnings("ignore:The lst_array is not self-consistent")
+@pytest.mark.parametrize(
+    "labels, ipol",
+    [
+        (["bb", "aa", "ba", "ab"], {0: 0, 1: 0}),  # OP-2207: ipol = 0 throughout
+        (
+            ["Unknown", "RR", "RL", "LR", "LL", "LH", "LV", "RH", "RV"]
+            + ["HR", "HL", "HH", "HV", "VR", "VL", "VH", "VV"],
+            {0: 11, 1: 16},  # MIR v8: HH, VV
+        ),
+    ],
+)
+def test_split_tuning_pol_codes(mir_data, labels, ipol):
+    """
+    Test that split-tuned data read the same whatever the pol codes of the file, i.e.
+    with the windows of receiver B (yy) as the ones numbered 512 up, as they are with
+    the legacy codes (where vv has pol code 1).
+    """
+    # Make the test data set look like it was recorded with split-tuning
+    sp_slot = mir_data.bl_data.get_value("ant1rx", header_key=mir_data.sp_data["blhid"])
+    mir_data.sp_data._data["gunnLO"][sp_slot == 1] += 30.0
+    mir_data.sp_data._data["fsky"][sp_slot == 1] += 30.0
+
+    legacy_obj = Mir()
+    legacy_obj._init_from_mir_parser(mir_data.copy())
+
+    _set_pol_codes(mir_data, labels)
+    bl = mir_data.bl_data._data
+    bl_slot = bl["ant1rx"].copy()
+    for rx, value in ipol.items():
+        bl["ipol"][bl_slot == rx] = value
+
+    mir_obj = Mir()
+    mir_obj._init_from_mir_parser(mir_data)
+
+    moved_up = mir_obj.spw_array > 255
+    assert np.any(moved_up) and not np.all(moved_up)
+    assert np.all(
+        mir_obj.flex_spw_polarization_array == np.where(moved_up, -6, -5)  # yy, xx
+    )
+    assert mir_obj == legacy_obj
+
+
+@pytest.mark.filterwarnings("ignore:> 25 ms errors detected reading in LST values")
+@pytest.mark.filterwarnings("ignore:The lst_array is not self-consistent")
+@pytest.mark.filterwarnings("ignore:The uvw_array does not match the expected values")
+@pytest.mark.filterwarnings("ignore:1 of 1 integrations fall outside the archived")
+@pytest.mark.filterwarnings("ignore:Pre v.4 MIR file format detected")
+def test_mir_hook(tmp_path):
+    """
+    Test that the function given as mir_hook is called on the MirParser object of each
+    folder, before they are combined and before the metadata are put to use.
+    """
+    filepath = fetch_data("sma_mir")
+    seen = []
+
+    def double_tsys(mir_data):
+        seen.append((mir_data.filepath, len(mir_data._file_dict)))
+        for field in ["tsys", "tsys_rx2"]:
+            mir_data.eng_data._data[field] *= 2.0
+
+    plain, hooked = UVData(), UVData()
+    plain.read_mir(filepath)
+    hooked.read_mir(filepath, mir_hook=double_tsys)
+    assert seen == [(os.path.abspath(filepath), 1)]
+    assert np.allclose(hooked.data_array, 2.0 * plain.data_array)
+    assert np.allclose(hooked.nsample_array, plain.nsample_array / 4.0)
+
+    # A second folder, 10 s later (with nothing duplicated, so that the two combine)
+    later = str(tmp_path / "later")
+    later_data = MirParser(filepath)
+    later_data.in_data["mjd"] += 10.0 / 86400.0
+    later_data.codes_data.set_value("code", "later", where=("v_name", "eq", "source"))
+    for attr, field in {"bl": "ampave", "sp": "tau0", "we": "Tamb"}.items():
+        getattr(later_data, attr + "_data")[field] += 1
+    later_data.eng_data["ambient_load_temperature"] += 1
+    later_data.write(later, load_data=True)
+    seen.clear()
+    plain.read_mir([filepath, later], run_check=False)
+    hooked.read_mir([filepath, later], run_check=False, mir_hook=double_tsys)
+    assert seen == [(os.path.abspath(filepath), 1), (later, 1)]
+    assert hooked.Ntimes == 2
+    assert np.allclose(hooked.data_array, 2.0 * plain.data_array)
+
+
 @pytest.mark.filterwarnings("ignore:Pre v.4 MIR file format detected")
 @pytest.mark.filterwarnings("ignore:1 of 1 integrations fall outside the archived")
 @pytest.mark.filterwarnings("ignore:The lst_array is not self-consistent")

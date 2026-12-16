@@ -8857,6 +8857,11 @@ class UVData(UVBase):
             If set to True, scan the integration headers at read-in and repair where
             necessary. Default is False, generally not needed (unless a prior read
             failed with a MirPackdataError).
+        mir_hook : callable
+            Function to call on the `MirParser` object of each MIR folder once its
+            metadata are loaded, which can modify the object in place (e.g., to correct
+            known issues with the metadata). When reading several folders, this happens
+            before they are combined. Anything returned is ignored. Default is None.
         metadata_only : bool
             Option to load metadata only (no visibilities). Default is False.
         run_check : bool
