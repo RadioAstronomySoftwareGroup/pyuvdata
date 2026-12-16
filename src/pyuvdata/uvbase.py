@@ -666,7 +666,7 @@ class UVBase:
                             )
 
                         for ind, name in enumerate(rec_names):
-                            if isinstance(
+                            if not isinstance(
                                 param.value[name].item(0), param.expected_type[ind]
                             ):
                                 raise ValueError(
