@@ -144,9 +144,6 @@ class UVFlag(UVBase):
     mode : {"metric", "flag"}, optional
         The mode determines whether the object has a floating point metric_array
         or a boolean flag_array.
-    provenance : str or array-like of str, optional
-        String specifying the provenance of the metric/flag array(s). Passing in a
-        list of str internally sets the UVFlag object in "multi" mode.
     copy_flags : bool, optional
         Whether to copy flags from indata to new UVFlag object
     waterfall : bool, optional
@@ -189,7 +186,6 @@ class UVFlag(UVBase):
         indata=None,
         *,
         mode="metric",
-        provenance="",
         copy_flags=False,
         waterfall=False,
         history="",
@@ -224,7 +220,7 @@ class UVFlag(UVBase):
             description=desc,
             expected_type=str,
             form="str",
-            value=provenance,
+            value="",
             required=False,
         )
 
@@ -528,7 +524,6 @@ class UVFlag(UVBase):
             self.__init__(
                 indata[0],
                 mode=mode,
-                provenance=provenance,
                 copy_flags=copy_flags,
                 waterfall=waterfall,
                 history=history,
@@ -542,7 +537,6 @@ class UVFlag(UVBase):
                     fobj = UVFlag(
                         i,
                         mode=mode,
-                        provenance=provenance,
                         copy_flags=copy_flags,
                         waterfall=waterfall,
                         history=history,
@@ -713,10 +707,7 @@ class UVFlag(UVBase):
 
         # a metadata-only UVData object sets up all the UVFlag metadata
         uvd = UVData.new(empty=False, **kwargs)
-        with warnings.catch_warnings():
-            # new() sets the provenance itself just below
-            warnings.filterwarnings("ignore", message=".*object has no provenance")
-            uvf = cls(uvd, mode=mode, waterfall=waterfall)
+        uvf = cls(uvd, mode=mode, waterfall=waterfall)
 
         shape = uvf.flag_array.shape if mode == "flag" else uvf.metric_array.shape
         uvf.provenance = provenance
@@ -767,6 +758,33 @@ class UVFlag(UVBase):
             self._polarization_array.acceptable_vals = list(np.arange(-8, 0)) + list(
                 np.arange(1, 5)
             )
+
+    def _get_columns(self):
+        """Return the provenance names and one plain array per flag or metric set."""
+        current = self.flag_array if self.mode == "flag" else self.metric_array
+        if self.multi:
+            names = list(self.provenance)
+            return names, [current[name] for name in names]
+        return [self.provenance], [current]
+
+    def _store_columns(self, names, arrays):
+        """Store flag or metric sets on the object, replacing the current ones."""
+        dtype = np.bool_ if self.mode == "flag" else np.float64
+        if len(names) == 1:
+            self.provenance = names[0]
+            array = np.asarray(arrays[0], dtype=dtype)
+        else:
+            self.provenance = list(names)
+            columns = [(name, dtype) for name in names]
+            array = np.zeros(np.shape(arrays[0]), dtype=columns).view(np.recarray)
+            for name, values in zip(names, arrays, strict=True):
+                array[name] = values
+
+        self._set_provenance()
+        if self.mode == "flag":
+            self.flag_array = array
+        else:
+            self.metric_array = array
 
     def _set_mode_flag(self):
         """Set the mode and required parameters consistent with a flag object."""
@@ -1577,6 +1595,97 @@ class UVFlag(UVBase):
             self.history, self.pyuvdata_version_str
         ):
             self.history += self.pyuvdata_version_str
+
+        if run_check:
+            self.check(
+                check_extra=check_extra, run_check_acceptability=run_check_acceptability
+            )
+
+    def collapse_flags(
+        self,
+        provenance=None,
+        *,
+        method="or",
+        new_provenance=None,
+        run_check=True,
+        check_extra=True,
+        run_check_acceptability=True,
+    ):
+        """
+        Collapse selected flag sets into a single flag set, in place.
+
+        The selected flag sets are replaced by one flag set, which takes the
+        position of the first selected one. The other flag sets are kept. If only
+        one flag set is left, the object becomes a single object.
+
+        Parameters
+        ----------
+        provenance : array-like of str, optional
+            Names of the flag sets to collapse. Defaults to all of them.
+        method : {"or", "and"}
+            "or" flags a sample if any selected set flags it, "and" only if all of
+            them do.
+        new_provenance : str, optional
+            Name of the collapsed flag set. Defaults to the selected names joined
+            by "|" (for "or") or "&" (for "and").
+        run_check : bool
+            Option to check for the existence and proper shapes of parameters
+            after collapsing the flags.
+        check_extra : bool
+            Option to check optional parameters as well as required ones.
+        run_check_acceptability : bool
+            Option to check acceptable range of the values of parameters after
+            collapsing the flags.
+
+        """
+        if self.mode != "flag":
+            raise ValueError(
+                "collapse_flags can only be used on flag mode UVFlag objects."
+            )
+
+        method = method.lower()
+        if method == "or":
+            combine, separator = np.logical_or, "|"
+        elif method == "and":
+            combine, separator = np.logical_and, "&"
+        else:
+            raise ValueError('method must be "or" or "and".')
+
+        names, arrays = self._get_columns()
+        if provenance is None:
+            selected = names
+        elif isinstance(provenance, str):
+            selected = [provenance]
+        else:
+            selected = list(provenance)
+
+        missing = [name for name in selected if name not in names]
+        if missing:
+            raise ValueError(f"There are no flags with provenance: {missing}")
+
+        if new_provenance is None:
+            new_provenance = separator.join(selected)
+        if new_provenance in names and new_provenance not in selected:
+            raise ValueError(
+                f"new_provenance {new_provenance!r} is already used by a flag set "
+                "that is not being collapsed."
+            )
+
+        collapsed = combine.reduce([arrays[names.index(name)] for name in selected])
+
+        # the collapsed set takes the place of the first selected one
+        values = {}
+        for name, array in zip(names, arrays, strict=True):
+            if name == selected[0]:
+                values[new_provenance] = collapsed
+            elif name not in selected:
+                values[name] = array
+        self._store_columns(list(values), list(values.values()))
+
+        self.history += (
+            f"Collapsed flags {', '.join(selected)} with {method!r} into "
+            f"{new_provenance}. "
+        )
 
         if run_check:
             self.check(
@@ -3994,14 +4103,7 @@ class UVFlag(UVBase):
             )
 
         # TODO: Update uvd to save multiple flags/metrics with provenance?
-        try:
-            self.provenance = indata.provenance
-        except AttributeError:
-            warnings.warn(
-                f"The input {type(indata).__name__} object has no provenance, so the "
-                "UVFlag provenance is set to an empty string."
-            )
-            self.provenance = ""
+        self.provenance = getattr(indata, "provenance", "")
         self._set_provenance()
 
         self.Nfreqs = indata.Nfreqs
@@ -4115,9 +4217,6 @@ class UVFlag(UVBase):
         mode : {"metric", "flag"}, optional
             The mode determines whether the object has a floating point metric_array
             or a boolean flag_array.
-        provenance : str or array-like of str, optional
-            String specifying the provenance of the metric/flag array(s). Passing in an
-            arraylike of str internally sets the UVFlag object in "multi" mode.
         copy_flags : bool, optional
             Whether to copy flags from indata to new UVFlag object
         waterfall : bool, optional
@@ -4161,14 +4260,7 @@ class UVFlag(UVBase):
             )
 
         # TODO: Update uvcal to save multiple flags/metrics with provenance?
-        try:
-            self.provenance = indata.provenance
-        except AttributeError:
-            warnings.warn(
-                f"The input {type(indata).__name__} object has no provenance, so the "
-                "UVFlag provenance is set to an empty string."
-            )
-            self.provenance = ""
+        self.provenance = getattr(indata, "provenance", "")
         self._set_provenance()
 
         self.Nfreqs = indata.Nfreqs
