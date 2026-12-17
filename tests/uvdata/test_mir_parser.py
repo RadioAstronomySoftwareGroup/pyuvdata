@@ -11,67 +11,235 @@ data.
 
 import copy
 import os
+from functools import partial
 
 import h5py
 import numpy as np
 import pytest
+from astropy.time import Time
 
+from pyuvdata import UVData, utils
 from pyuvdata.datasets import fetch_data
+from pyuvdata.telescopes import known_telescope_location
 from pyuvdata.testing import check_warnings
+from pyuvdata.uvdata import mir_numba
+from pyuvdata.uvdata.mir import Mir
 from pyuvdata.uvdata.mir_parser import (
+    COMPASS_LAYOUTS,
+    COMPASS_SUPPORTED_VERSIONS,
     NEW_AUTO_DTYPE,
     NEW_AUTO_HEADER,
     NEW_VIS_DTYPE,
     NEW_VIS_HEADER,
+    OLD_AUTO_DTYPE,
     OLD_AUTO_HEADER,
+    OLD_VIS_DTYPE,
+    MirCompassError,
     MirMetaError,
     MirPackdataError,
     MirParser,
 )
 
+# The COMPASS format versions to build solution files in, as (major, minor). Every one
+# the reader supports, so that each layout gets the same tests.
+COMPASS_TEST_VERSIONS = sorted(COMPASS_SUPPORTED_VERSIONS)
 
-@pytest.fixture(scope="module")
-def compass_soln_file(tmp_path_factory):
-    tmp_path = tmp_path_factory.mktemp("mir_parser", numbered=True)
-    filename = os.path.join(tmp_path, "compass_soln.mat")
-    with h5py.File(filename, "w") as file:
-        # Set up some basic indexing for our one-baseline test file
-        file["antArr"] = np.array([[1, 4]])
-        file["ant1Arr"] = np.array([[1]])
-        file["ant2Arr"] = np.array([[4]])
-        file["rx1Arr"] = np.repeat([0, 0, 1, 1], 4).reshape(1, -1)
-        file["rx2Arr"] = np.repeat([0, 0, 1, 1], 4).reshape(1, -1)
-        file["sbArr"] = np.repeat([0, 1, 0, 1], 4).reshape(1, -1)
-        file["winArr"] = np.tile([[1, 2, 3, 4]], 4)
 
-        # Make a set of bp solns that are easy to recreate in the test (to verify
-        # that we actually have the solutions that we expect).
-        bp_soln = np.arange(16 * 16384) + (np.flip(np.arange(16 * 16384)) * 1j)
+def _ver_str(version):
+    # Spell a version tuple the way COMPASS does, e.g. (0, 13) -> "0.13".
+    return ".".join(str(item) for item in version)
 
-        bp_soln = np.reshape(
-            np.concatenate((bp_soln / 2, np.conj(np.reciprocal(bp_soln)))),
-            (2, 16, 16384),
-        ).astype(np.complex64)
 
-        file["reBandpassArr"] = bp_soln.real
-        file["imBandpassArr"] = bp_soln.imag
-
-        # Populate the SEFD values
-        file["sefdArr"] = np.ones(bp_soln.shape)
-
-        # This number is pulled from the test mir_data object, in in_data["mjd"].
-        file["mjdArr"] = np.array([[59054.69153811]])
-
-        # Set up a picket fence of flags for the "normal" flagging. Note we use
-        # uint8 here because of the compression scheme COMPASS uses.
-        file["flagArr"] = np.full((1, 1, 16, 2048), 170, dtype=np.uint8)
-
-        # Set up the static flags so that the first half of the spectrum is flagged.
-        file["staticFlagArr"] = np.tile(
-            ((np.arange(2048) < 1024) * 255).reshape(1, 1, -1).astype(np.uint8),
-            (8, 16, 1),
+def _write_compass_version(file, ver_str, layout):
+    # Write a version marker the way the writer of format `layout` stores it.
+    if "compassVersion" in file:
+        del file["compassVersion"]
+    if layout >= (0, 13):
+        # A scalar variable-length UTF-8 string
+        file["compassVersion"] = ver_str
+    else:
+        file["compassVersion"] = np.array(
+            [[ord(char) for char in ver_str]], dtype=np.uint16
         )
 
+
+def _compass_layout(filename):
+    # The (major, minor) format version of a solution file written by _make_compass_soln
+    # (see _write_compass_version for how the two layouts store their version).
+    with h5py.File(filename, "r") as file:
+        return (0, 13) if file["compassVersion"].dtype.kind in "OSU" else (0, 12)
+
+
+def _make_compass_soln(filename, layout, mjd=(59054.69153811,), time_scale="TT"):
+    # Write a minimal but complete COMPASS solution file in format version `layout`.
+    paths = COMPASS_LAYOUTS[layout]
+
+    # Make a set of bp solns that are easy to recreate in the test (to verify
+    # that we actually have the solutions that we expect).
+    bp_soln = np.reshape(
+        np.arange(2 * 8 * 16384) + (np.flip(np.arange(2 * 8 * 16384)) * 1j),
+        (2, 1, 8, 16384, 1),
+    )
+
+    # Exp bp soln shape is (Nrx, Nants, Nwin, Nchan, 2) w/ float32s on the
+    # final axis ([real imag]).
+    bp_soln = np.concatenate(
+        (bp_soln / 2, np.conj(np.reciprocal(bp_soln))), axis=1
+    ).astype(np.complex64)
+
+    # Set up a picket fence of flags for the "normal" flagging. Note we use uint8 here
+    # because of the compression scheme COMPASS uses. Flags shape is (Nints, Npols,
+    # Nbase, Nwin, Nchan//8). COMPASS packs least-significant bit first, so
+    # 85 = 0b01010101 flags the even channels.
+    flag_arr = np.full((len(mjd), 2, 1, 8, 2048), 85, dtype=np.uint8)
+
+    # Set up the static flags so that the first half of the spectrum is flagged,
+    # first quarter w/ ant flags and second quarter w/ base flags
+    static_arr = np.zeros(2048, dtype=np.uint8)
+    static_arr[:512] = 255
+    static_ant = np.tile(static_arr, (2, 8, 8, 1))
+    static_arr[:512] = 0
+    static_arr[512:1024] = 255
+    static_base = np.tile(static_arr, (2, 28, 8, 1))
+
+    with h5py.File(filename, "w") as file:
+        # Format version marker, checked against COMPASS_SUPPORTED_VERSIONS on read.
+        _write_compass_version(file, _ver_str(layout) + ".3", layout)
+
+        # Set up some basic indexing for our one-baseline test file. 0.12 records 1D
+        # arrays as MATLAB does, as (1, N) row vectors.
+        for name, value in [
+            ("ant", [1, 4]),
+            ("ant1", [1]),
+            ("ant2", [4]),
+            ("rx1", [0, 3]),
+            ("rx2", [0, 3]),
+            ("rx", [0, 3]),
+            ("sb", [0, 0, 0, 0, 1, 1, 1, 1]),
+            ("win", [1, 2, 3, 4, 1, 2, 3, 4]),
+            ("mjd", list(mjd)),
+        ]:
+            file[paths[name]] = np.array(value if layout >= (0, 13) else [value])
+
+        file[paths["bandpass"]] = bp_soln.view(np.float32)
+
+        # Populate the SEFD values, exp shape (Nrx, Nants, Nwin, Nchan)
+        file[paths["sefd"]] = np.ones((2, 2, 8, 16384))
+
+        # Both writers chunk these one integration per chunk.
+        file.create_dataset(
+            paths["per_int"], data=flag_arr, chunks=(1,) + flag_arr.shape[1:]
+        )
+        file[paths["static_ant"]] = static_ant
+        file[paths["static_base"]] = static_base
+
+        if layout >= (0, 13):
+            # The redux's own flags: chunk 4 whole, channel 1 of every 8, and channels
+            # 0-4095 of ant 4 in RxA and 4096-8191 of ant 1 in RxB
+            window = np.zeros(flag_arr.shape[:-1], dtype=np.uint8)
+            window[..., [3, 7]] = 1
+            file["flags/redux/window"] = window
+            file["flags/redux/spectral"] = np.full_like(flag_arr, 2)
+            file["flags/redux/meta"] = np.zeros((2, 2, 8, 2048), dtype=np.uint8)
+            file["flags/redux/meta"][0, 1, :, :512] = 255
+            file["flags/redux/meta"][1, 0, :, 512:1024] = 255
+            file.attrs["time_scale"] = time_scale
+            file.attrs["jypk"] = 97.661 / (0.75 * 0.988457)
+            for group in ["meta", "calibration", "flags"]:
+                file[group].attrs["complete"] = np.uint8(1)
+
+
+def _move_antenna(mir_data, tmp_path, ant_idx=0, delta=(1e-2, 0.0, 0.0)):
+    # Write out an antennas file with one antenna moved, and update the object with it.
+    antpos_data = mir_data.antpos_data.copy()
+    xyz_pos = antpos_data["xyz_pos"]
+    xyz_pos[ant_idx] += delta
+    antpos_data["xyz_pos"] = xyz_pos
+    antpos_data.write(tmp_path)
+    mir_data.update_antenna_positions(os.path.join(tmp_path, "antennas"))
+
+
+def _set_vis_fac(mir_data):
+    # Every other record gets a factor, the rest are left w/ none (zero)
+    vis_fac = mir_data.sp_data["vis_fac"]
+    vis_fac[::2] = 0.5j
+    mir_data.sp_data["vis_fac"] = vis_fac
+
+
+def _assert_records_equal(got, exp):
+    # Compare two sets of spectral records (in the format of vis_data or raw_data).
+    assert got.keys() == exp.keys()
+    for hid, rec in exp.items():
+        assert got[hid].keys() == rec.keys()
+        for field, val in rec.items():
+            assert np.array_equal(got[hid][field], val, equal_nan=True), (hid, field)
+
+
+def _read_all(mir_data, data_type, **kwargs):
+    # Read every selected record in a single pass, gathered up as `load_data` does.
+    data_dict = {}
+    for _, int_dict in mir_data.stream_integrations(data_type, batch=None, **kwargs):
+        data_dict.update(int_dict)
+    return data_dict
+
+
+def _read_whole_records(mir_data, data_type):
+    # Read every integration on disk in full, header and all, one at a time. This is
+    # slow but simple, which makes it a good reference for `_read_packdata`.
+    records = {}
+    for filepath, file_dict in mir_data._file_dict.items():
+        fdict = file_dict[data_type]
+        filename = os.path.join(filepath, fdict["filetype"])
+        for inhid, idict in fdict["int_dict"].items():
+            rec_dtype = np.dtype(
+                fdict["read_hdr_fmt"] + [("packdata", "B", idict["record_size"])]
+            )
+            records[inhid] = np.fromfile(
+                filename, dtype=rec_dtype, count=1, offset=idict["record_start"]
+            )[0]
+    return records
+
+
+def _packdata_args(mir_data, data_type):
+    # The packed block of the test data's one integration, along with the header keys
+    # and positions of the records within it, as the unpacking helpers take them.
+    attr = mir_data.sp_data if data_type == "cross" else mir_data.ac_data
+    packdata = _read_whole_records(mir_data, data_type)[1]["packdata"]
+    return (
+        packdata.view(NEW_VIS_DTYPE if data_type == "cross" else NEW_AUTO_DTYPE),
+        attr.get_header_keys(),
+        attr._recpos_dict["start_idx"].astype(np.int64),
+        attr._recpos_dict["end_idx"].astype(np.int64),
+    )
+
+
+def _copy_raw(mir_data, packdata, hid_arr, sidx_arr, eidx_arr):
+    # Pick raw records out of a packed block and detach them, as is done on read.
+    raw_dict = {
+        hid: {"scale_fac": packdata[sidx], "data": packdata[(sidx + 1) : eidx]}
+        for hid, sidx, eidx in zip(hid_arr, sidx_arr, eidx_arr, strict=True)
+    }
+    mir_data._copy_scaled_inplace(raw_dict, packdata, sidx_arr, eidx_arr)
+    return raw_dict
+
+
+# Warnings raised whenever the (v3-format) test data set is read fresh from disk: the
+# metadata gets brought up to v4, and its single integration falls in a gap of the
+# archived doppler-tracking record.
+V4_COMPLIANCE_WARNINGS = [
+    "Pre v.4 MIR file format detected",
+    "fall outside the archived doppler-tracking record",
+]
+
+
+@pytest.fixture(
+    scope="module", params=COMPASS_TEST_VERSIONS, ids=lambda ver: "v" + _ver_str(ver)
+)
+def compass_soln_file(tmp_path_factory, request):
+    """A reference solution file, once in each supported layout."""
+    tmp_path = tmp_path_factory.mktemp("mir_parser", numbered=True)
+    filename = os.path.join(tmp_path, "compass_soln.h5")
+    _make_compass_soln(filename, request.param)
     yield filename
 
 
@@ -195,7 +363,7 @@ def test_mir_raw_data(mir_data, tmp_path):
     mir_data._write_cross_data(filepath)
     # Sub out the file we need to read from
     mir_data._file_dict = {filepath: list(mir_data._file_dict.values())[0]}
-    raw_data = mir_data._read_data("cross", scale_data=False)
+    raw_data = _read_all(mir_data, "cross", scale_data=False)
 
     assert raw_data.keys() == mir_data.raw_data.keys()
 
@@ -216,13 +384,16 @@ def test_mir_auto_data(mir_data: MirParser, tmp_path):
     """
     filepath = os.path.join(tmp_path, "test_write_auto")
 
+    mir_data.ac_data._recalc_dataoff(
+        data_dtype=NEW_AUTO_DTYPE, data_nvals=1, scale_data=False
+    )
     mir_data._write_auto_data(filepath)
     # Sub out the file we need to read from, and fix a couple of attributes that changed
     # since we are no longer spoofing values (after reading in data from old-style file)
     mir_data._file_dict = {filepath: list(mir_data._file_dict.values())[0]}
     mir_data._file_dict[filepath]["auto"]["filetype"] = "ach_read"
     mir_data._file_dict[filepath]["auto"]["read_hdr_fmt"] = NEW_AUTO_HEADER
-    int_dict, mir_data._ac_dict = mir_data.ac_data._generate_recpos_dict(
+    int_dict, mir_data.ac_data._recpos_dict = mir_data.ac_data._generate_recpos_dict(
         data_dtype=NEW_AUTO_DTYPE,
         data_nvals=1,
         pad_nvals=0,
@@ -231,7 +402,7 @@ def test_mir_auto_data(mir_data: MirParser, tmp_path):
         reindex=True,
     )
     mir_data._file_dict[filepath]["auto"]["int_dict"] = int_dict
-    auto_data = mir_data._read_data("auto")
+    auto_data = _read_all(mir_data, "auto")
 
     assert auto_data.keys() == mir_data.auto_data.keys()
 
@@ -244,16 +415,22 @@ def test_mir_auto_data(mir_data: MirParser, tmp_path):
 
 @pytest.mark.filterwarnings("ignore", message=["No cross data", "No auto data"])
 @pytest.mark.parametrize("data_type", ["none", "raw", "vis", "load", "no_auto"])
-def test_mir_write_full(mir_data, tmp_path, data_type):
+@pytest.mark.parametrize("move_ants", [False, True])
+def test_mir_write_full(mir_data, tmp_path, data_type, move_ants):
     """
     Mir write dataset tester.
 
-    Make sure we can round-trip a MIR dataset correctly.
+    Make sure we can round-trip a MIR dataset correctly, including one whose antenna
+    positions have been updated and whose visibilities need a factor applied (the data
+    on disk staying as they are, with the change in w and factor written alongside).
     """
     # We want to clear our the auto data here, since we can't _yet_ write that out
     mir_data.unload_data()
     if data_type == "no_auto":
         mir_data._clear_auto()
+    if move_ants:
+        _move_antenna(mir_data, tmp_path)
+        _set_vis_fac(mir_data)
 
     if data_type in ["vis", "raw", "no_auto"]:
         mir_data.load_data(load_raw=(data_type == "raw"), apply_tsys=False)
@@ -287,10 +464,19 @@ def test_mir_write_full(mir_data, tmp_path, data_type):
     # Take care of some auto-specific stuff, which because we spoofed the original
     # ac_data attribute, won't be _exactly_ the same.
     if mir_copy._has_auto:
-        assert mir_data._ac_dict.values() != mir_copy._ac_dict.values()
         mir_data._ac_dict = mir_copy._ac_dict = None
+        mir_data.ac_data._recpos_dict = mir_copy.ac_data._recpos_dict = None
         assert np.any(mir_data.ac_data["dataoff"] != mir_copy.ac_data._data["dataoff"])
         mir_data.ac_data._data["dataoff"] = mir_copy.ac_data._data["dataoff"] = 0
+
+    # Written from vis_data, the data already carry the change in w and the factor, and
+    # so are written without either (raw data are written w/ them, since they still
+    # need them).
+    if move_ants and mir_data.vis_data is not None:
+        for field, meta in [("delta_w", "bl_data"), ("vis_fac", "sp_data")]:
+            assert np.any(getattr(mir_data, meta)[field])
+            assert not np.any(getattr(mir_copy, meta)[field])
+            getattr(mir_data, meta)._data[field] = 0
 
     # Check for final equality with the above exceptions handled.
     assert mir_data == mir_copy
@@ -303,62 +489,228 @@ def test_compass_read_err(mir_data: MirParser, compass_soln_file):
     # MirParser will complain if data are already loaded when attempting to read in
     # the COMPASS solutions, so unloading it should allow it resolve the error above.
     mir_data.unload_data()
+
+    # The solutions also have to match the number of channels on disk (made not to here
+    # by recording an average over two channels for every record).
+    mir_data.sp_data._recpos_dict["chan_avg"][:] = 2
+    with pytest.raises(ValueError, match="COMPASS flags do not match the number"):
+        mir_data.read_compass_solns(compass_soln_file, load_bandpass=False)
+    with pytest.raises(ValueError, match="COMPASS bandpass solutions do not match"):
+        mir_data.read_compass_solns(compass_soln_file)
+    mir_data.sp_data._recpos_dict["chan_avg"][:] = 1
     mir_data.read_compass_solns(compass_soln_file)
 
+    # Applied as data are read in, the solutions match `_apply_compass_solns` (to within
+    # rounding, where numpy multiplies complex values w/ fused multiply-adds).
+    cal_data = _read_all(mir_data, "cross", apply_cal=True, apply_tsys=False)
+    ref_data = mir_data._apply_compass_solns(
+        _read_all(mir_data, "cross", apply_cal=False, apply_tsys=False)
+    )
+    for sphid, sp_vis in cal_data.items():
+        assert np.array_equal(sp_vis["flags"], ref_data[sphid]["flags"])
+        assert np.array_equal(sp_vis["weights"], ref_data[sphid]["weights"])
+        np.testing.assert_allclose(sp_vis["data"], ref_data[sphid]["data"], rtol=2.5e-7)
 
-def test_compass_flag_sphid_apply(mir_data: MirParser, compass_soln_file):
+
+@pytest.fixture
+def compass_soln_copy(compass_soln_file, tmp_path):
+    """Give each test a writable copy of the reference solution file."""
+    filename = os.path.join(tmp_path, "compass_soln_copy.h5")
+    with h5py.File(compass_soln_file, "r") as src, h5py.File(filename, "w") as dest:
+        # Group.copy keeps groups, attributes and chunking intact
+        dest.attrs.update(src.attrs)
+        for key in src:
+            src.copy(src[key], dest, name=key)
+    yield filename
+
+
+@pytest.mark.parametrize(
+    "ver_str,err_msg",
+    [
+        ["0.11.9", "contains version"],
+        ["own", None],
+        ["not-a-version", "compassVersion"],
+        [None, "compassVersion not found"],
+    ],
+)
+def test_compass_version_check(mir_data, compass_soln_copy, ver_str, err_msg):
+    """A version that is unsupported, unparsable or missing is reported as such."""
+    layout = _compass_layout(compass_soln_copy)
+    with h5py.File(compass_soln_copy, "r+") as file:
+        if ver_str is None:
+            del file["compassVersion"]
+        else:
+            # A bare "major.minor" is fine -- the patch level is not part of the schema.
+            ver_str = _ver_str(layout) if ver_str == "own" else ver_str
+            _write_compass_version(file, ver_str, layout)
+
+    mir_data.unload_data()
+    if err_msg is None:
+        mir_data.read_compass_solns(compass_soln_copy)
+        return
+
+    with pytest.raises(MirCompassError, match=err_msg) as err:
+        mir_data.read_compass_solns(compass_soln_copy)
+    # The message has to name the file, and what would have been acceptable.
+    assert compass_soln_copy in str(err.value)
+    if "contains" in err_msg:
+        for supported in COMPASS_SUPPORTED_VERSIONS:
+            assert _ver_str(supported) in str(err.value)
+
+
+# TODO(0.12 removal): with one layout left, there is no other one to mistake it for.
+def test_compass_layout_mismatch(mir_data: MirParser, compass_soln_copy):
+    """A file claiming the other layout's version is missing that layout's datasets."""
+    layout = _compass_layout(compass_soln_copy)
+    other = next(ver for ver in COMPASS_TEST_VERSIONS if ver != layout)
+    with h5py.File(compass_soln_copy, "r+") as file:
+        _write_compass_version(file, _ver_str(other) + ".0", layout)
+
+    mir_data.unload_data()
+    with pytest.raises(MirCompassError, match="missing required dataset") as err:
+        mir_data.read_compass_solns(compass_soln_copy)
+    assert COMPASS_LAYOUTS[other]["per_int"] in str(err.value)
+
+
+@pytest.mark.parametrize("group", ["meta", "calibration", "flags"])
+def test_compass_incomplete_group(mir_data: MirParser, tmp_path, group):
+    """A 0.13 file left behind by an export that failed partway is refused as such."""
+    filename = os.path.join(tmp_path, "compass_soln.h5")
+    _make_compass_soln(filename, (0, 13))
+    with h5py.File(filename, "r+") as file:
+        del file[group].attrs["complete"]
+
+    mir_data.unload_data()
+    with pytest.raises(MirCompassError, match=f"group\\(s\\) {group} are not marked"):
+        mir_data.read_compass_solns(filename)
+
+
+def _matlab_pack_flags(flags):
     """
-    Test COMPASS per-sphid flagging.
+    Pack flags along the last axis the way COMPASS does in MATLAB.
 
-    Test that applying COMPASS flags on a per-sphid basis works as expected.
+    Mirrors ``for k = 1:8, x = bitset(x, k, flags(..., k:8:end)); end`` from
+    export_compass_solns.m (bit k holds the k-th channel of each block of 8), and is
+    written out by hand so that it does not lean on numpy's own notion of bit order.
     """
-    # Unflag previously flagged data
-    for entry in mir_data.vis_data.values():
-        entry["flags"][:] = False
-
-    assert mir_data._compass_bp_soln is None
-    vis_data = mir_data.vis_data
-    mir_data.vis_data = None
-    mir_data.read_compass_solns(compass_soln_file, load_flags=True, load_bandpass=False)
-    mir_data.vis_data = vis_data
-    mir_data._apply_compass_solns(mir_data.vis_data)
-    for key, entry in mir_data.vis_data.items():
-        if mir_data.sp_data.get_value("corrchunk", header_key=key) != 0:
-            assert not np.all(entry["flags"][1::2])
-            assert np.any(entry["flags"][::2])
+    packed = np.zeros(flags.shape[:-1] + (flags.shape[-1] // 8,), dtype=np.uint8)
+    for kdx in range(8):
+        packed |= flags[..., kdx::8].astype(np.uint8) << kdx
+    return packed
 
 
-def test_compass_flag_static_apply(mir_data, compass_soln_file):
+def test_compass_flag_bit_order(mir_data: MirParser, compass_soln_copy):
     """
-    Test COMPASS static flagging.
+    Test that COMPASS static flags come back on the channels that COMPASS flagged.
 
-    Test that applying COMPASS flags on a per-baseline (all time) basis works correctly.
+    A known channel pattern is packed the way COMPASS packs it, written to a solution
+    file, read back and applied, and has to land on exactly the same channels. The
+    per-integration flags get the same check from the picket fence of flags used in
+    test_compass_flag_int_matching.
     """
-    # Make sure that a priori flags are preserved
+    nchan = 16384
+    rng = np.random.default_rng(5)
+    pattern = rng.random(nchan) < 0.3
+    # A run starting one channel into a byte (0b11111110 at its first byte, which is
+    # how the bit order was caught on real data), plus a lone flag at an odd offset.
+    pattern[4800:5200] = False
+    pattern[4857:5000] = True
+    pattern[6000:6016] = False
+    pattern[6001] = True
+    # Left clear, for a flag set beforehand (which has to survive)
+    pattern[-1] = False
+
+    packed = _matlab_pack_flags(pattern)
+    assert packed[4856 // 8] == 0b11111110
+    # Under numpy's default (MSB-first) order the same bytes would decode to
+    # something else, so this pattern can tell the two conventions apart.
+    assert not np.array_equal(np.unpackbits(packed).view(bool), pattern)
+
+    paths = COMPASS_LAYOUTS[_compass_layout(compass_soln_copy)]
+    with h5py.File(compass_soln_copy, "r+") as file:
+        # Split the pattern across the antenna and baseline flags, so that both are
+        # checked (the applied flags are their union).
+        low = np.arange(nchan) < 5000
+        for name, part in [("static_ant", low), ("static_base", ~low)]:
+            dset = file[paths[name]]
+            dset[...] = np.broadcast_to(_matlab_pack_flags(pattern & part), dset.shape)
+
     for entry in mir_data.vis_data.values():
         entry["flags"][:] = False
         entry["flags"][-1] = True
+    pattern[-1] = True
 
+    # Static flags are only used where no per-integration flags match.
     mir_data.in_data["mjd"] += 1
 
     vis_data = mir_data.vis_data
     mir_data.vis_data = None
-    with check_warnings(
-        UserWarning, "No metadata from COMPASS matches that in this data set."
-    ):
+    with check_warnings(UserWarning, "No metadata from COMPASS matches"):
         mir_data.read_compass_solns(
-            compass_soln_file, load_flags=True, load_bandpass=False
+            compass_soln_copy, load_flags=True, load_bandpass=False
         )
-
     assert mir_data._compass_bp_soln is None
     mir_data.vis_data = vis_data
     mir_data._apply_compass_solns(mir_data.vis_data)
 
     for key, entry in mir_data.vis_data.items():
         if mir_data.sp_data.get_value("corrchunk", header_key=key) != 0:
-            assert np.all(entry["flags"][:8192])
-            assert not np.any(entry["flags"][8192:-1])
-            assert np.all(entry["flags"][-1])
+            np.testing.assert_array_equal(entry["flags"], pattern)
+
+
+@pytest.mark.parametrize(
+    "layout,time_scale,redux_flags",
+    [(layout, "TT", "off") for layout in COMPASS_TEST_VERSIONS]
+    + [((0, 13), "UTC", level) for level in ["off", "window", "spectral", "all"]],
+    ids=lambda val: "v" + _ver_str(val) if isinstance(val, tuple) else val,
+)
+def test_compass_flag_int_matching(
+    mir_data: MirParser, tmp_path, layout, time_scale, redux_flags
+):
+    """Test that per-integration and redux flags come from the matching integration."""
+    mjd = mir_data.in_data["mjd"][0]
+    if time_scale == "UTC":
+        mjd = Time(mjd, format="mjd", scale="tt").utc.mjd
+    filename = os.path.join(tmp_path, "compass_soln.h5")
+    _make_compass_soln(
+        filename,
+        layout,
+        mjd=[mjd - 0.3 / 86400, mjd, mjd + 0.3 / 86400],
+        time_scale=time_scale,
+    )
+    with h5py.File(filename, "r+") as file:
+        # The middle integration is the nearest; flag everything in the other two.
+        per_int = file[COMPASS_LAYOUTS[layout]["per_int"]]
+        per_int[0] = 255
+        per_int[2] = 255
+        if layout >= (0, 13):
+            # ...and the redux's flags are only in the middle one.
+            file["flags/redux/window"][::2] = 0
+            file["flags/redux/spectral"][::2] = 0
+
+    for entry in mir_data.vis_data.values():
+        entry["flags"][:] = False
+
+    vis_data = mir_data.vis_data
+    mir_data.vis_data = None
+    mir_data.read_compass_solns(
+        filename, load_flags=True, load_bandpass=False, redux_flags=redux_flags
+    )
+    assert mir_data.jypk == (97.661 / (0.75 * 0.988457) if layout >= (0, 13) else 130.0)
+    mir_data.vis_data = vis_data
+    mir_data._apply_compass_solns(mir_data.vis_data)
+    level = ["off", "window", "spectral", "all"].index(redux_flags)
+    for key, entry in mir_data.vis_data.items():
+        chunk = mir_data.sp_data.get_value("corrchunk", header_key=key)
+        if chunk != 0:
+            # The picket fence of per_int, plus the redux's flags at each level
+            exp_flags = np.arange(16384) % 2 == 0
+            exp_flags |= (level > 0) and (chunk == 4)
+            exp_flags[1::8] |= level > 1
+            blhid = mir_data.sp_data.get_value("blhid", header_key=key)
+            rx = mir_data.bl_data.get_value("ant1rx", header_key=blhid)
+            exp_flags[4096 * rx : 4096 * (rx + 1)] |= level > 2
+            assert np.array_equal(entry["flags"], exp_flags)
 
 
 @pytest.mark.parametrize("muck_solns", ["none", "some", "all"])
@@ -406,6 +758,32 @@ def test_compass_bp_apply(mir_data: MirParser, compass_soln_file, muck_solns):
             assert (muck_solns != "none") == np.all(entry["flags"])
 
 
+def test_compass_bp_freq_slope(mir_data: MirParser, tmp_path):
+    """Test that a slope recorded w/ the bandpass scales it across each window."""
+    filename = os.path.join(tmp_path, "compass_soln.h5")
+    _make_compass_soln(filename, (0, 13))
+    mir_data.unload_data()
+    mir_data.read_compass_solns(filename)
+    ref_solns = mir_data._compass_bp_soln
+
+    freq = np.linspace(229e9, 231e9, 16384) + 1e10 * np.arange(16).reshape(2, 8, 1)
+    with h5py.File(filename, "r+") as file:
+        file["calibration/bandpass"].attrs["freq_slope"] = 0.4
+        file["meta/freq"] = freq
+
+    soln_dict = mir_data._read_compass_solns(filename)["bp_gains_corr"]
+    assert soln_dict.keys() == ref_solns.keys()
+    for key, soln in soln_dict.items():
+        ref, (_, rx1, _, rx2, sb, win) = ref_solns[key], key
+        # Applied once per antenna, w/ the solutions being what gets divided out
+        scale = 1.0
+        for rx in (rx1, rx2):
+            win_freq = freq[rx, 4 * sb + win - 1]
+            scale = scale * (win_freq / np.median(win_freq)) ** -0.4
+        np.testing.assert_allclose(soln["cal_soln"], ref["cal_soln"] * scale, rtol=5e-7)
+        np.testing.assert_array_equal(soln["weight_soln"], ref["weight_soln"])
+
+
 def test_compass_no_op(mir_data: MirParser, compass_soln_file):
     mir_data.read_compass_solns(
         compass_soln_file, load_flags=False, load_bandpass=False
@@ -416,18 +794,39 @@ def test_compass_no_op(mir_data: MirParser, compass_soln_file):
     assert mir_data._compass_static_flags is None
 
 
-def test_compass_rechunk_routing(mir_data: MirParser, compass_soln_file):
+@pytest.mark.parametrize("chan_shift", [0, 3])
+def test_compass_rechunk_routing(mir_data: MirParser, compass_soln_file, chan_shift):
+    """COMPASS solns applied on read match loaded data, and come before any shift."""
+    # Shift by chan_shift channels on disk, leaving the pseudo-cont alone. The bandpass
+    # and flags vary channel to channel, so applying them after the shift would not
+    # match the loaded data (calibrated on read, then shifted).
+    freq_shift = (
+        -chan_shift
+        * (mir_data.sp_data["fres"] / 1000)
+        * (mir_data.sp_data["corrchunk"] != 0)
+    )
     mir_data.unload_data()
     mir_data.read_compass_solns(compass_soln_file)
     mir_data.rechunk(16)
+    mir_data.redoppler_data(freq_shift=freq_shift, kernel_type="nearest")
     mir_data.load_data()
 
-    mir_copy = MirParser(
-        mir_data.filepath, compass_soln=compass_soln_file, has_auto=True
-    )
+    with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
+        mir_copy = MirParser(
+            mir_data.filepath, compass_soln=compass_soln_file, has_auto=True
+        )
     mir_copy.load_data()
+    mir_copy.redoppler_data(freq_shift=freq_shift, kernel_type="nearest")
     mir_copy.rechunk(16)
 
+    assert mir_data == mir_copy
+    for sphid, sp_vis in mir_data.vis_data.items():
+        assert np.array_equal(sp_vis["flags"], mir_copy.vis_data[sphid]["flags"])
+
+    # Adding objects matches their records up with the solutions again.
+    mir_copy._compass_cal["bp_idx"][:] = -1
+    assert mir_data != mir_copy
+    mir_copy += mir_data
     assert mir_data == mir_copy
 
 
@@ -610,7 +1009,16 @@ def test_fix_int_dict_cross(mir_data):
                 "read_hdr_fmt": NEW_VIS_HEADER,
                 "read_data_fmt": NEW_VIS_DTYPE,
                 "common_scale": True,
-            }
+            },
+            "auto": {
+                "int_dict": {
+                    2: {"inhid": 1, "record_size": 2097172, "record_start": 0}
+                },
+                "filetype": "autoCorrelations",
+                "read_hdr_fmt": OLD_AUTO_HEADER,
+                "read_data_fmt": OLD_AUTO_DTYPE,
+                "common_scale": False,
+            },
         }
     }
 
@@ -619,7 +1027,6 @@ def test_fix_int_dict_cross(mir_data):
     mir_data.bl_data._data["inhid"][:] = 2
     mir_data.in_data._data["inhid"][:] = 2
     mir_data.sp_data._data["nch"][:] = 1
-    mir_data._sp_dict[2] = mir_data._sp_dict.pop(1)
 
     # Plug in the bad entry
     mir_data._file_dict = good_dict
@@ -628,94 +1035,627 @@ def test_fix_int_dict_cross(mir_data):
     mir_data._fix_int_dict("cross")
     assert good_dict == mir_data._file_dict
 
-    # Plug in the bad entry again
-    mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"] = bad_entry.copy()
-    with check_warnings(UserWarning, "Values in int_dict do not match"):
-        mir_data._read_data("cross", scale_data=False)
-
-    assert good_dict == mir_data._file_dict
-
     # Attempt to load the data
-    _ = mir_data._read_data("cross", scale_data=False)
+    _ = _read_all(mir_data, "cross", scale_data=False)
+
+    # Plug in the bad entry again, which without the fix is caught on read.
+    mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"] = bad_entry.copy()
+    with pytest.raises(MirPackdataError, match="fix_int_dict=True"):
+        _read_all(mir_data, "cross", scale_data=False)
 
 
 @pytest.mark.parametrize(
-    "kwargs,muck_int_dict,errfunc,errtype,errmsg",
+    "muck,errtype,errmsg",
     [
-        [{"raise_err": True}, True, pytest.raises, MirPackdataError, "File indexing "],
-        [{}, True, check_warnings, UserWarning, "File indexing information "],
-        [{"raise_err": True}, False, pytest.raises, ValueError, "inhid_arr contains "],
-        [{}, False, check_warnings, UserWarning, "inhid_arr contains keys not"],
+        [{"inhid": 2}, MirPackdataError, "File indexing information differs"],
+        [{"record_size": 5}, MirPackdataError, "File indexing information differs"],
+        [None, ValueError, "inhid_groups contains keys not found"],
     ],
 )
-def test_read_packdata_inhid_err(
-    kwargs, muck_int_dict, errfunc, errtype, errmsg, mir_data
-):
-    if muck_int_dict:
-        mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"][1] = {
-            "inhid": 2,
-            "record_size": 1048680,
-            "record_start": 0,
-        }
-        inhid_arr = [1]
+def test_read_packdata_errs(mir_data: MirParser, muck, errtype, errmsg):
+    """Bad indexing info, or integrations missing from disk, are caught on read."""
+    recpos = mir_data.sp_data._recpos_dict
+    inhid_groups = {1: np.arange(len(recpos["start_idx"]))}
+    if muck is None:
+        inhid_groups[2] = inhid_groups[1]
     else:
-        inhid_arr = [1, 2]
-    with errfunc(errtype, match=errmsg):
-        mir_data._read_packdata(mir_data._file_dict, inhid_arr=inhid_arr, **kwargs)
+        mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"][1].update(muck)
+
+    with pytest.raises(errtype, match=errmsg):
+        mir_data._read_packdata(
+            "cross", inhid_groups, recpos["start_idx"], recpos["end_idx"]
+        )
 
 
-def test_read_packdata_mmap(mir_data):
-    """Test that reading in vis data with mmap works just as well as np.read"""
-    mmap_data = mir_data._read_packdata(
-        mir_data._file_dict, mir_data.in_data["inhid"], use_mmap=True
-    )
-
-    reg_data = mir_data._read_packdata(
-        mir_data._file_dict, mir_data.in_data["inhid"], use_mmap=False
-    )
-
-    assert mmap_data.keys() == reg_data.keys()
-    for key in mmap_data:
-        assert np.array_equal(mmap_data[key], reg_data[key])
-
-
-@pytest.mark.parametrize("attr", ["_make_packdata", "_read_data"])
-def test_data_errs(mir_data, attr):
+def test_make_packdata_errs(mir_data: MirParser):
     with pytest.raises(ValueError, match="Argument for data_type not recognized"):
-        getattr(mir_data, attr)(None)
+        mir_data._make_packdata(
+            int_dict=None,
+            recpos_dict=None,
+            group_dict=None,
+            index_dict=None,
+            data_dict=None,
+            data_type=None,
+        )
 
 
 @pytest.mark.parametrize(
     "compass_soln,kwargs,err_msg",
     [
-        [False, {}, "Cannot apply calibration if no tables loaded."],
-        [True, {"scale_data": False}, "Cannot return raw data if setting apply_cal=Tr"],
+        [False, {"data_type": "cross"}, "Cannot apply calibration if no tables"],
+        [True, {"data_type": "cross", "scale_data": False}, "Cannot return raw data"],
+        [True, {"data_type": None}, "Argument for data_type not recognized"],
     ],
 )
-def test_read_data_errs(mir_data, compass_soln, kwargs, err_msg):
+def test_stream_integrations_errs(mir_data: MirParser, compass_soln, kwargs, err_msg):
     mir_data._has_compass_soln = compass_soln
     with pytest.raises(ValueError, match=err_msg):
-        mir_data._read_data("cross", apply_cal=True, **kwargs)
+        next(mir_data.stream_integrations(apply_cal=True, **kwargs))
 
 
-def test_read_packdata__make_packdata(mir_data: MirParser):
-    """Verify that making packdata produces the same result as reading packdata"""
+def test_make_packdata_matches_file(mir_data: MirParser):
+    """Verify that making packdata gives back the same records as are on disk."""
     mir_data.load_data(load_raw=True)
 
-    _read_data = mir_data._read_packdata(
-        mir_data._file_dict, mir_data.in_data["inhid"], "cross"
-    )
+    whole_dict = _read_whole_records(mir_data, "cross")
 
     make_data = mir_data._make_packdata(
-        mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"],
-        mir_data._sp_dict,
-        mir_data.raw_data,
-        "cross",
+        int_dict=mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"],
+        recpos_dict=mir_data.sp_data._recpos_dict,
+        group_dict={1: np.arange(1, 21)},
+        index_dict={1: np.arange(20)},
+        data_dict=mir_data.raw_data,
+        data_type="cross",
     )
 
-    assert _read_data.keys() == make_data.keys()
-    for key in _read_data:
-        assert np.array_equal(_read_data[key][0], make_data[key])
+    assert whole_dict.keys() == make_data.keys()
+    for key in whole_dict:
+        assert np.array_equal(whole_dict[key], make_data[key])
+
+
+@pytest.mark.parametrize("data_type", ["cross", "auto"])
+@pytest.mark.parametrize("scale_data", [True, False])
+@pytest.mark.parametrize("move_ants", [False, True])
+def test_stream_integrations_batches(
+    mir_data: MirParser, data_type, scale_data, move_ants, tmp_path
+):
+    """Streaming in batches must hand back exactly what a single pass does.
+
+    The batch size decides only how much is held at a time, so it must not change any
+    value, and a batch larger than the number of integrations has to behave as a single
+    pass rather than falling off the end (the test data have just the one). Moving
+    antennas (and a factor for the visibilities) must likewise reach both alike, as
+    must a selection.
+    """
+    if data_type == "auto" and not scale_data:
+        pytest.skip("scale_data does not apply to the autos")
+    if move_ants:
+        _move_antenna(mir_data, tmp_path)
+        _set_vis_fac(mir_data)
+        # As well as a Doppler shift (of 1.6 channels) and COMPASS solutions, all
+        # applied as data are read in.
+        mir_data.unload_data()
+        mir_data.select(where=("isb", "eq", 1))
+        mir_data.redoppler_data(
+            freq_shift=-1.6 * (mir_data.sp_data["fres"] / 1000), tol=0
+        )
+        soln_file = os.path.join(tmp_path, "compass_soln.h5")
+        _make_compass_soln(soln_file, COMPASS_TEST_VERSIONS[-1])
+        mir_data.read_compass_solns(soln_file)
+
+    expected = _read_all(mir_data, data_type, scale_data=scale_data)
+    streamed = {}
+    inhid_list = []
+    for inhid, idict in mir_data.stream_integrations(
+        data_type, batch=2, scale_data=scale_data
+    ):
+        inhid_list.append(inhid)
+        streamed.update(idict)
+
+    # Integrations arrive in order, once each, w/ the records that are selected.
+    assert inhid_list == sorted(set(inhid_list))
+    if data_type == "cross":
+        assert set(streamed) == set(mir_data.sp_data["sphid"])
+    _assert_records_equal(streamed, expected)
+
+
+def test_update_antenna_positions(mir_data: MirParser, tmp_path):
+    """Moving antennas matches UVData.update_antenna_positions w/ delta_antpos=True.
+
+    Visibilities already loaded take the change in place, those unpacked (or converted
+    from raw data) afterwards take it on the way in, and raw data stay as they are on
+    disk, with the change in w recorded in bl_data.
+    """
+    orig_vis = copy.deepcopy(mir_data.vis_data)
+    old_xyz = mir_data.antpos_data["xyz_pos"]
+    new_xyz = old_xyz.copy()
+    new_xyz[0] += [5e-3, -3e-3, 2e-3]
+    new_xyz[4] += [-4e-3, 1e-3, 6e-3]
+    # Antenna 8 is listed at the origin, which marks it as having no new position
+    new_xyz[7] = 0.0
+    antpos_data = mir_data.antpos_data.copy()
+    antpos_data["xyz_pos"] = new_xyz
+    antpos_data.write(tmp_path)
+    antpos_file = os.path.join(tmp_path, "antennas")
+
+    telescope_lon = known_telescope_location("SMA").lon.rad
+    new_pos = dict(
+        zip(
+            [1, 5], utils.ECEF_from_rotECEF(new_xyz[[0, 4]], telescope_lon), strict=True
+        )
+    )
+    ref_uv = UVData()
+    mir_obj = Mir()
+    with check_warnings(UserWarning, match="> 25 ms errors detected reading in LST"):
+        mir_obj._init_from_mir_parser(mir_data.copy())
+    ref_uv._convert_from_filetype(mir_obj)
+    ref_uv.update_antenna_positions(new_pos, delta_antpos=True)
+
+    mir_data.load_data(load_raw=True)
+    raw_data = copy.deepcopy(mir_data.raw_data)
+    mir_data.unload_data()
+    with pytest.raises(ValueError, match="No such file or folder exists"):
+        mir_data.update_antenna_positions(os.path.join(tmp_path, "nowhere"))
+    mir_data.update_antenna_positions(antpos_file)
+
+    # Unmoved antennas keep their stored positions, and only baselines with a moved
+    # antenna pick up a change in w.
+    unmoved = [1, 2, 3, 5, 6, 7]
+    assert np.array_equal(mir_data.antpos_data["xyz_pos"][unmoved], old_xyz[unmoved])
+    moved = np.isin(mir_data.bl_data["iant1"], [1, 5]) | np.isin(
+        mir_data.bl_data["iant2"], [1, 5]
+    )
+    assert np.all(mir_data.bl_data["delta_w"][moved] != 0)
+    assert not np.any(mir_data.bl_data["delta_w"][~moved])
+
+    mir_uv = UVData()
+    mir_obj = Mir()
+    with check_warnings(UserWarning, match="> 25 ms errors detected reading in LST"):
+        mir_obj._init_from_mir_parser(mir_data.copy())
+    mir_uv._convert_from_filetype(mir_obj)
+    assert np.allclose(mir_uv.uvw_array, ref_uv.uvw_array, rtol=0, atol=1e-5)
+    assert np.allclose(mir_uv.data_array, ref_uv.data_array, rtol=1e-5, atol=1e-6)
+    assert np.allclose(
+        mir_uv.telescope.antenna_positions,
+        ref_uv.telescope.antenna_positions,
+        atol=1e-9,
+    )
+
+    # Raw data stay as they are on disk, and pick up the change in w when converted
+    mir_data.load_data(load_cross=True)
+    vis_data = copy.deepcopy(mir_data.vis_data)
+    mir_data.load_data(load_raw=True)
+    for sphid, sp_raw in raw_data.items():
+        assert np.array_equal(sp_raw["data"], mir_data.raw_data[sphid]["data"])
+    with check_warnings(UserWarning, match="Converting previously loaded data"):
+        mir_data.load_data(load_cross=True, allow_conversion=True)
+    for sphid, sp_vis in vis_data.items():
+        assert np.allclose(
+            sp_vis["data"], mir_data.vis_data[sphid]["data"], rtol=1e-6, atol=0
+        )
+
+    # A selection unpacks the same values for the records it keeps
+    mir_data.select(where=("isb", "eq", 1))
+    mir_data.load_data(load_cross=True, allow_downselect=False)
+    assert 0 < len(mir_data.vis_data) < len(vis_data)
+    for sphid, sp_vis in mir_data.vis_data.items():
+        assert np.array_equal(sp_vis["data"], vis_data[sphid]["data"])
+    with check_warnings(UserWarning, match="Unable to update data attributes"):
+        mir_data.select(reset=True)
+    mir_data.load_data(load_cross=True)
+
+    # Positions are compared against the current ones, so doing it again is a no-op
+    with check_warnings(UserWarning, match="No antenna positions appear to have"):
+        mir_data.update_antenna_positions(tmp_path)
+
+    # The change in w accumulates, so that moving them back undoes it, including for
+    # the visibilities already loaded (which only take the latest change).
+    antpos_data["xyz_pos"] = old_xyz
+    antpos_data.write(tmp_path, overwrite=True)
+    mir_data.update_antenna_positions(antpos_file)
+    assert np.allclose(mir_data.bl_data["delta_w"], 0.0, rtol=0, atol=1e-12)
+    for sphid, sp_vis in orig_vis.items():
+        assert np.allclose(
+            sp_vis["data"], mir_data.vis_data[sphid]["data"], rtol=1e-5, atol=0
+        )
+
+
+@pytest.mark.parametrize(
+    "first_read",
+    [
+        {"in_read": 2, "bl_read": 2, "sp_read": 1.55, "sch_read": 1.3},
+        {
+            "in_read": 2,
+            "bl_read": 2,
+            "sp_read": 2,
+            "sch_read": 2,
+            "we_read": 2,
+            "eng_read": 1.5,
+        },
+        {},
+    ],
+)
+@pytest.mark.parametrize("read_partial", [True, False])
+def test_update(mir_data: MirParser, tmp_path, first_read, read_partial):
+    """Verify that update follows a data set as it is written to disk."""
+    with pytest.raises(ValueError, match="update only supports cross-correlation"):
+        mir_data.update()
+    mir_data._clear_auto()
+    with pytest.raises(ValueError, match="update only supports MIR file versions 4"):
+        mir_data.update()
+
+    mir_data.codes_data.set_value("code", "4", where=("v_name", "eq", "filever"))
+    with check_warnings(UserWarning, "Writing out raw data with tsys applied."):
+        mir_data.write(tmp_path)
+
+    # Repeat the one integration in the test data three times over, with new header
+    # keys (and times, so that they are not flagged as being out of order).
+    for name in ["in_data", "bl_data", "sp_data", "eng_data", "we_data"]:
+        attr = getattr(mir_data, name)
+        data = np.tile(
+            np.fromfile(os.path.join(tmp_path, attr._filetype), attr.dtype), 3
+        )
+        copy_idx = np.repeat(np.arange(3), data.size // 3)
+        for field, step in [
+            ("inhid", 1),
+            ("ints", 1),
+            ("blhid", mir_data.bl_data._size),
+            ("sphid", mir_data.sp_data._size),
+            ("mjd", 30 / 86400),
+        ]:
+            if field in data.dtype.names:
+                data[field] += copy_idx * step
+        data.tofile(os.path.join(tmp_path, attr._filetype))
+    with open(os.path.join(tmp_path, "sch_read"), "rb") as file:
+        packdata = file.read()
+    with open(os.path.join(tmp_path, "sch_read"), "wb") as file:
+        for inhid in range(1, 4):
+            file.write(np.int32(inhid).tobytes() + packdata[4:])
+
+    compass_soln = os.path.join(tmp_path, "compass_soln.h5")
+    _make_compass_soln(compass_soln, COMPASS_TEST_VERSIONS[-1])
+    full_data = MirParser(tmp_path, compass_soln=compass_soln)
+    file_dict = {}
+    for filename in os.listdir(tmp_path):
+        with open(os.path.join(tmp_path, filename), "rb") as file:
+            file_dict[filename] = file.read()
+
+    # Lay down the files as the online system would part way through integration 2,
+    # with eng_read (written last) holding only integration 1, and with anything not
+    # listed in first_read holding integration 1 also. Then lay down the rest. The
+    # partial integration is caught either on the first read, or (with only the first
+    # integration there to begin with) by update.
+    for idx in range(4):
+        for filename, data in file_dict.items():
+            nint = first_read.get(filename, 1) if idx < 2 else 3
+            if idx == 0 and not read_partial:
+                nint = 1
+            if filename in ["codes_read", "antennas", "compass_soln.h5"]:
+                nint = 3
+            with open(os.path.join(tmp_path, filename), "wb") as file:
+                file.write(data[: int(len(data) * nint / 3)])
+        if idx == 0:
+            mir_data = MirParser(tmp_path, compass_soln=compass_soln)
+        else:
+            # Only the last stage, and the first if partial records are there to be
+            # found by update, have anything new to read.
+            exp_updated = (idx == 2) or (
+                idx == 1 and bool(first_read) and not read_partial
+            )
+            check_data = mir_data.copy()
+            if exp_updated:
+                # Whatever has been done to the object is cleared with new records.
+                mir_data.sp_data["fsky"] = 0.0
+                mir_data.select(where=("corrchunk", "eq", 1))
+                mir_data.rechunk(2)
+            assert mir_data.update(fix_int_dict=read_partial) == exp_updated
+            if not exp_updated:
+                assert mir_data == check_data
+                # A reset should not bring back records that are missing others.
+                mir_data.reset()
+        # Nothing of an integration that is missing records should be showing.
+        if idx < 2:
+            assert np.all(mir_data.bl_data["inhid"] == 1)
+            assert np.all(mir_data.sp_data["inhid"] == 1)
+
+    assert mir_data == full_data
+    mir_data.load_data()
+    full_data.load_data()
+    assert mir_data == full_data
+
+
+def test_read_mir_hook(mir_data: MirParser):
+    """Verify that the hook is given the metadata as recorded, ahead of their use."""
+    seen = {}
+
+    def drop_baseline(mir_hook_data):
+        # Where the metadata came from is known, but nothing is indexed as of yet
+        seen["filepath"] = mir_hook_data.filepath
+        seen["git_hash"] = mir_hook_data._git_hash
+        seen["file_dict"] = mir_hook_data._file_dict
+        for field in ["u", "v", "w"]:
+            mir_hook_data.bl_data._data[field][0] = 0.0
+
+    warn_msg = [*V4_COMPLIANCE_WARNINGS, "spectral records flagged due to baseline"]
+    with check_warnings(UserWarning, match=warn_msg):
+        mir_copy = MirParser(mir_data.filepath, mir_hook=drop_baseline)
+    assert seen == {"filepath": mir_data.filepath, "git_hash": {}, "file_dict": {}}
+
+    # The change made by the hook is what the flagging of bad records went by, and
+    # it is not undone by a reset.
+    is_bad = mir_copy.sp_data["blhid"] == mir_copy.bl_data["blhid"][0]
+    assert np.array_equal((mir_copy.sp_data["flags"] & 2097152) != 0, is_bad)
+    assert not (mir_data.sp_data["flags"] & 2097152).any()
+    mir_copy.reset()
+    assert mir_copy.bl_data["u"][0] == 0.0
+
+
+def test_read_make_v3_compliant_deprecated():
+    with check_warnings(
+        [DeprecationWarning, UserWarning, UserWarning],
+        match=[
+            "The make_v3_compliant keyword is deprecated",
+            "Pre v.4 MIR file format detected",
+            "fall outside the archived doppler-tracking record",
+        ],
+    ):
+        mir_data = MirParser(fetch_data("sma_mir"), make_v3_compliant=True)
+    assert mir_data.in_data._size == 1
+
+
+@pytest.mark.parametrize("mode", ["loaded", "reload", "convert"])
+def test_delta_w_unchanged_baselines(mir_data: MirParser, mode, tmp_path):
+    """Verify that baselines with no change in w have their visibilities left alone."""
+    # Make the last baseline one between an antenna and itself, such that a move of
+    # that antenna leaves it be, and then move one of the two antennas. Note that the
+    # data are loaded again once that is done, since the normalization of them
+    # depends on which antennas a baseline has.
+    mir_data.bl_data._data["iant1"][-1] = mir_data.bl_data._data["iant2"][-1] = 4
+    mir_data.unload_data()
+    mir_data.load_data(load_cross=True)
+    orig_vis = copy.deepcopy(mir_data.vis_data)
+
+    # The change is either applied to the visibilities already loaded, or as they
+    # are read back in, or as they are converted from the raw data.
+    if mode != "loaded":
+        mir_data.unload_data()
+    if mode == "convert":
+        mir_data.load_data(load_raw=True)
+    _move_antenna(mir_data, tmp_path, 3, (5e-3, -3e-3, 2e-3))
+    if mode == "reload":
+        mir_data.load_data(load_cross=True)
+    elif mode == "convert":
+        with check_warnings(UserWarning, "Converting previously loaded data"):
+            mir_data.load_data(load_cross=True, allow_conversion=True)
+
+    delta_w = mir_data.bl_data["delta_w"]
+    assert np.all(delta_w[:-1] != 0) and (delta_w[-1] == 0)
+    for sphid, blhid in zip(*mir_data.sp_data[["sphid", "blhid"]], strict=True):
+        same_data = np.array_equal(
+            mir_data.vis_data[sphid]["data"], orig_vis[sphid]["data"], equal_nan=True
+        )
+        assert same_data == (blhid == mir_data.bl_data["blhid"][-1])
+
+
+@pytest.fixture
+def mir_data_two_int(mir_data: MirParser):
+    """Split the one integration of the test data in two, half the baselines each."""
+    mir_data.unload_data()
+    mir_data._clear_auto()
+    for name in ["in_data", "we_data", "eng_data"]:
+        attr = getattr(mir_data, name)
+        new_attr = attr.copy()
+        for field in ["inhid", "ints"]:
+            if field in new_attr.dtype.names:
+                new_attr._data[field] += 1
+        attr.__iadd__(new_attr, fast_concat=True)
+    mir_data.in_data._data["mjd"][1] += 30 / 86400
+
+    bl_data = mir_data.bl_data._data
+    sp_data = mir_data.sp_data._data
+    bl_data["inhid"][bl_data["blhid"] > 2] = 2
+    sp_data["inhid"][sp_data["blhid"] > 2] = 2
+    int_dict = mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"]
+    int_dict[2] = {**int_dict[1], "inhid": 2}
+
+    yield mir_data
+
+
+def test_flag_shadowed_antennas(mir_data: MirParser):
+    with check_warnings(None):
+        mir_data.flag_shadowed_antennas()
+    assert not np.any(mir_data.sp_data["flags"] & 131072)
+
+    # Point the array along the horizon in the direction of Subaru.
+    mir_data.in_data["az"] = 54.0
+    mir_data.in_data["el"] = 0.0
+    with check_warnings(
+        UserWarning, "20 of 20 spectral records flagged due to Subaru shadowing."
+    ):
+        mir_data.flag_shadowed_antennas()
+    assert np.all(mir_data.sp_data["flags"] & 131072)
+
+
+@pytest.mark.parametrize(
+    "source_pos,dds_pos,filever,bad_inhid",
+    [
+        [[0, 0, 0], [0, 0, 0], "3", []],  # One source, where the DDS does not change
+        [[0, 1, 2], [0, 1, 2], "3", []],  # DDS follows the source
+        [[0, 1, 1], [0, 0, 1], "3", [2]],  # DDS is late
+        [[0, 1, 2], [0, 0, 0], "3", [2, 3]],  # DDS is stuck
+        [[0, 1, 0], [0, 0, 0], "3", [2, 3]],  # Still stuck once back on the source
+        [[0, 1, 0], [0, 0, 1e-6], "3", [2]],  # No longer stuck once set again
+        [[0, 0.1, 0], [0, 0, 0], "3", []],  # Too small of a move (e.g., a mosaic)
+        [[0, 0, 0], [0, None, 0], "3", [2]],  # DDS has no position
+        [[0, 1, 2], [0, 0, 0], "2", []],  # DDS position not recorded
+    ],
+)
+def test_flag_dds_mismatch(
+    mir_data_two_int: MirParser, source_pos, dds_pos, filever, bad_inhid
+):
+    """Check flagging of the DDS server, w/ offsets in degrees per integration."""
+    mir_data = mir_data_two_int
+    # Add a third integration
+    for attr in [mir_data.in_data, mir_data.eng_data]:
+        new_attr = attr.copy()
+        new_attr._data = new_attr._data[new_attr._data["inhid"] == 2]
+        new_attr._data["inhid"] = 3
+        attr._data = np.concatenate([attr._data, new_attr._data])
+        attr._mask = np.ones(len(attr._data), dtype=bool)
+        attr._set_header_key_index_dict()
+    mir_data.sp_data._data["inhid"][::4] = 3
+    mir_data.sp_data._set_header_key_index_dict()
+
+    in_data = mir_data.in_data._data
+    in_data["decr"] += np.radians(source_pos)
+    in_data["adec"] += np.radians([0 if pos is None else pos for pos in dds_pos])
+    for field in ["ara", "adec"]:
+        in_data[field][[pos is None for pos in dds_pos]] = 0
+    codes = mir_data.codes_data._data
+    codes["code"][codes["v_name"] == "filever"] = filever
+
+    msg = "spectral records flagged due to the DDS server not following the source."
+    with check_warnings(UserWarning if bad_inhid else None, msg if bad_inhid else None):
+        mir_data.flag_dds_mismatch()
+    is_bad = np.isin(mir_data.sp_data["inhid"], bad_inhid)
+    assert set(bad_inhid).issubset(mir_data.sp_data["inhid"])
+    assert np.array_equal((mir_data.sp_data["flags"] & 8) != 0, is_bad)
+
+
+def test_flag_bad_records(mir_data_two_int: MirParser):
+    mir_data = mir_data_two_int
+    with check_warnings(None):
+        mir_data.flag_bad_records()
+    sizes = [len(getattr(mir_data, name)) for name in ("in_data", "bl_data", "sp_data")]
+    assert sizes == [2, 4, 20]
+
+    # Put both integrations at the same time, and zero out the first baseline.
+    mir_data.in_data["mjd"] = mir_data.in_data["mjd"][0]
+    for field in ["u", "v", "w"]:
+        mir_data.bl_data.set_value(field, 0.0, header_key=[1])
+    warn_msg = [
+        "10 of 20 spectral records flagged due to time ordering of data.",
+        "5 of 20 spectral records flagged due to baseline length.",
+    ]
+    with check_warnings(UserWarning, warn_msg):
+        mir_data.flag_bad_records()
+    sp_flags = mir_data.sp_data["flags"]
+    bad = (mir_data.sp_data["inhid"] == 2) | (mir_data.sp_data["blhid"] == 1)
+    assert np.array_equal((sp_flags & 2097152) != 0, bad)
+    sizes = [len(getattr(mir_data, name)) for name in ("in_data", "bl_data", "sp_data")]
+    assert sizes == [2, 4, 20]
+
+
+@pytest.mark.parametrize("has_pread", [True, False])
+# Default merging, merging only back-to-back ranges, and one read per range.
+@pytest.mark.parametrize(
+    "setting", [{}, {"SCATTER_READ_GAP": 0}, {"SCATTER_READ_MAX": 1}]
+)
+def test_read_packdata(mir_data: MirParser, has_pread, setting, monkeypatch):
+    """Selected records should match those picked out of whole integrations."""
+    if not has_pread:
+        # Mimic Windows, which has no os.pread
+        monkeypatch.delattr(os, "pread", raising=False)
+    for name, value in setting.items():
+        monkeypatch.setattr(f"pyuvdata.uvdata.mir_parser.{name}", value)
+
+    start_idx = mir_data.sp_data._recpos_dict["start_idx"]
+    end_idx = mir_data.sp_data._recpos_dict["end_idx"]
+    # Every third record, so that some reads have gaps to skip over. We also ask for
+    # the records in reverse, so the ranges have to be sorted.
+    inhid_groups = mir_data.sp_data.group_by(
+        "inhid", index=np.arange(0, len(start_idx), 3), return_index=True
+    )
+    inhid_groups = {inhid: idx_arr[::-1] for inhid, idx_arr in inhid_groups.items()}
+    packdata_dict = mir_data._read_packdata("cross", inhid_groups, start_idx, end_idx)
+    whole_dict = _read_whole_records(mir_data, "cross")
+
+    assert packdata_dict.keys() == inhid_groups.keys()
+    for inhid, idx_arr in inhid_groups.items():
+        packdata, sidx_arr, eidx_arr, _ = packdata_dict[inhid]
+        whole = whole_dict[inhid]["packdata"].view(packdata.dtype)
+        assert eidx_arr[-1] == len(packdata)
+        for idx, sidx, eidx in zip(idx_arr, sidx_arr, eidx_arr, strict=True):
+            exp = whole[start_idx[idx] : end_idx[idx]]
+            assert packdata[sidx:eidx].tobytes() == exp.tobytes()
+
+
+@pytest.mark.parametrize("kwarg", ["use_mmap", "read_only"])
+@pytest.mark.parametrize("value", [True, False])
+def test_load_data_withdrawn_kwargs(mir_data: MirParser, kwarg, value):
+    """The withdrawn read keywords are still accepted, and ignored (with a warning)."""
+    ref = _read_all(mir_data, "cross", scale_data=False)
+    with check_warnings(DeprecationWarning, f"The {kwarg} keyword is deprecated"):
+        mir_data.load_data(load_raw=True, **{kwarg: value})
+    _assert_records_equal(mir_data.raw_data, ref)
+
+
+@pytest.mark.parametrize("scale_data", [True, False])
+def test_unpack_old_vis_format(mir_data: MirParser, scale_data):
+    """Verify that big-endian (old format) packed data unpack identically.
+
+    Numba has no array type for non-native byte order, so handing an old-format block
+    straight to a kernel raises a TypingError rather than producing wrong numbers. There
+    is no old-format data set to test against, so byte-swap a current-format block and
+    check that both orders give the same answer.
+    """
+    packdata, *idx_args = _packdata_args(mir_data, "cross")
+    old_packdata = packdata.astype(OLD_VIS_DTYPE)
+    assert not old_packdata.dtype.isnative
+    assert np.array_equal(packdata, old_packdata)
+
+    # The raw path has to hand values back in the order they were recorded in, so
+    # `_copy_scaled_inplace` falls back to numpy rather than converting them.
+    nrec = len(idx_args[0])
+    unpack = partial(
+        mir_data._unpack_scaled,
+        norm_arr=np.ones((nrec, 2), dtype=np.complex128),
+        wt_arr=np.ones(nrec, dtype=np.float32),
+        all_flag_arr=np.zeros(nrec, dtype=bool),
+        chan_avg_arr=np.ones(nrec, dtype=int),
+        chan_shift_arr=np.zeros(nrec, dtype=int),
+        chan_frac_arr=np.zeros(nrec, dtype=float),
+    )
+    if not scale_data:
+        unpack = partial(_copy_raw, mir_data)
+    _assert_records_equal(unpack(old_packdata, *idx_args), unpack(packdata, *idx_args))
+
+
+def test_unpack_unscaled_matches_isnan(mir_data: MirParser):
+    """The auto path is a block copy plus an isnan and a fill, so check it composes."""
+    packdata, hid_arr, sidx_arr, eidx_arr = _packdata_args(mir_data, "auto")
+    data_dict = mir_data._unpack_unscaled(packdata, hid_arr, sidx_arr, eidx_arr)
+    for hid, sidx, eidx in zip(hid_arr, sidx_arr, eidx_arr, strict=True):
+        rec = packdata[sidx:eidx]
+        assert np.array_equal(data_dict[hid]["data"], rec, equal_nan=True)
+        assert np.array_equal(data_dict[hid]["flags"], np.isnan(rec))
+        assert np.array_equal(data_dict[hid]["weights"], np.ones_like(rec))
+
+    # The same should come back if handed data that are not of the native byte order.
+    swap_dict = mir_data._unpack_unscaled(
+        packdata.astype(packdata.dtype.newbyteorder()), hid_arr, sidx_arr, eidx_arr
+    )
+    _assert_records_equal(swap_dict, data_dict)
+
+
+def test_copy_scaled_inplace_kernel_and_numpy_agree(mir_data: MirParser, monkeypatch):
+    """Both sides of the COPY_KERNEL_MIN_RECS threshold must produce the same values.
+
+    The threshold is moved rather than the record count, since the test data set has
+    fewer records than the default threshold and the point here is that the numpy and
+    kernel copies agree on identical input.
+    """
+    args = _packdata_args(mir_data, "cross")
+    # A threshold above the record count has numpy make the copies, one below the kernel
+    monkeypatch.setattr(mir_numba, "COPY_KERNEL_MIN_RECS", len(args[1]) + 1)
+    numpy_side = _copy_raw(mir_data, *args)
+    monkeypatch.setattr(mir_numba, "COPY_KERNEL_MIN_RECS", 1)
+    kernel_side = _copy_raw(mir_data, *args)
+
+    _assert_records_equal(kernel_side, numpy_side)
+    # Both paths must detach the records from the (possibly read-only) block.
+    for rec in [*numpy_side.values(), *kernel_side.values()]:
+        assert rec["data"].flags.writeable
 
 
 def test_apply_tsys_errs(mir_data):
@@ -814,10 +1754,20 @@ def test_apply_tsys(mir_data, use_cont_det, bad_vals):
     mir_copy.unload_data()
     mir_copy.load_data(load_cross=True, apply_tsys=True)
 
-    for key, norm_fac in zip(mir_data.vis_data.keys(), norm_list, strict=True):
+    # Weights are 1/sigma**2 per real (or imag) part: 2 * bandwidth * time / SEFD**2
+    n_sample = np.abs(mir_data.sp_data["fres"] * 1e6) * mir_data.in_data["rinteg"][0]
+    wt_list = np.ones(20) if bad_vals else 2 * n_sample / norm_list**2
+    for key, norm_fac, wt_fac in zip(
+        mir_data.vis_data.keys(), norm_list, wt_list, strict=True
+    ):
         np.testing.assert_allclose(
             norm_fac * mir_data.vis_data[key]["data"],
             mir_copy.vis_data[key]["data"],
+            rtol=5e-7,
+        )
+        np.testing.assert_allclose(
+            wt_fac * mir_data.vis_data[key]["weights"],
+            mir_copy.vis_data[key]["weights"],
             rtol=5e-7,
         )
         assert np.array_equal(
@@ -828,6 +1778,11 @@ def test_apply_tsys(mir_data, use_cont_det, bad_vals):
     for key in mir_data.vis_data:
         np.testing.assert_allclose(
             mir_data.vis_data[key]["data"], mir_copy.vis_data[key]["data"], rtol=5e-7
+        )
+        np.testing.assert_allclose(
+            mir_data.vis_data[key]["weights"],
+            mir_copy.vis_data[key]["weights"],
+            rtol=5e-7,
         )
         assert np.array_equal(
             mir_data.vis_data[key]["flags"], mir_copy.vis_data[key]["flags"]
@@ -1076,7 +2031,8 @@ def test_write_warn(mir_data, tmp_path, unload_data, warn_msg):
     mir_data.unload_data()
     mir_data._clear_auto()
 
-    mir_copy = MirParser(testfile)
+    with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
+        mir_copy = MirParser(testfile)
     assert (
         mir_copy._file_dict[mir_copy.filepath] == mir_data._file_dict[mir_data.filepath]
     )
@@ -1128,6 +2084,21 @@ def test_rechunk_raw(inplace):
     assert raw_copy[5]["scale_fac"] == 0
     # First channel should just contain channel 1 data, second channel should be flagged
     assert np.all(raw_copy[5]["data"] == [-32766, -32764, -32768, -32768])
+
+
+def test_rechunk_raw_return_vis():
+    """Test that rechunk_raw can hand back the averaged spectra as visibilities."""
+    raw_data = {
+        5: {"data": np.arange(-16384, 16384, dtype=np.int16), "scale_fac": np.int16(1)}
+    }
+    exp_vis = MirParser._rechunk_data(
+        MirParser._convert_raw_to_vis(raw_data), [2], inplace=True
+    )
+    vis_data = MirParser._rechunk_raw(raw_data, [2], return_vis=True)
+
+    assert vis_data.keys() == exp_vis.keys()
+    for key in ["data", "flags", "weights"]:
+        assert np.array_equal(vis_data[5][key], exp_vis[5][key])
 
 
 @pytest.mark.parametrize("inplace", [True, False])
@@ -1252,14 +2223,69 @@ def test_rechunk_nop(mir_data):
     assert mir_data == mir_copy
 
 
-def test_rechunk_on_the_fly(mir_data):
-    mir_data.rechunk(8)
+@pytest.mark.parametrize(
+    "chan_avg,chan_shift", [[8, 0], [8, 1], [8, -2], [1, 0.4], [8, 0.375]]
+)
+def test_rechunk_on_the_fly(mir_data, chan_avg, chan_shift):
+    """Rechunk/redoppler loaded data, and compare to doing so as data are read in."""
+    mir_data.rechunk(chan_avg)
     mir_copy = mir_data.copy()
+    mir_plain = mir_data.copy()
 
+    # Shift by chan_shift (averaged) channels, leaving the pseudo-cont alone.
+    freq_shift = (
+        -chan_shift
+        * (mir_data.sp_data["fres"] / 1000)
+        * (mir_data.sp_data["corrchunk"] != 0)
+    )
+    mir_data.redoppler_data(freq_shift=freq_shift)
     mir_copy.unload_data()
+    mir_copy.redoppler_data(freq_shift=freq_shift)
     mir_copy.load_data(load_cross=True, load_auto=True)
 
-    assert mir_data == mir_copy
+    if chan_shift == int(chan_shift):
+        # Whole averaged channels, which come out the same either way (to rounding).
+        assert mir_data == mir_copy
+        for sphid, sp_vis in mir_data.vis_data.items():
+            assert np.array_equal(sp_vis["flags"], mir_copy.vis_data[sphid]["flags"])
+    elif chan_avg == 1:
+        # Both interpolate at the same resolution, so agree to within rounding.
+        assert mir_data == mir_copy
+    else:
+        # Here 3 channels on disk, which is applied as a whole channel shift on read,
+        # dropping just those channels (rather than flagging whole averaged channels).
+        assert mir_data != mir_copy
+        assert np.all(mir_copy.sp_data._recpos_dict["chan_frac"] == 0)
+        for sp_rec in mir_copy.sp_data:
+            sphid = sp_rec["sphid"]
+            sp_vis = mir_copy.vis_data[sphid]
+            plain_vis = mir_plain.vis_data[sphid]
+            if sp_rec["corrchunk"] == 0:
+                assert np.array_equal(sp_vis["data"], plain_vis["data"])
+                continue
+            # Only the first channel loses anything (3 of the 8 it averages over).
+            exp_weights = plain_vis["weights"].copy()
+            exp_weights[0] *= 5 / 8
+            assert np.array_equal(sp_vis["flags"], plain_vis["flags"])
+            np.testing.assert_allclose(sp_vis["weights"], exp_weights, rtol=1e-6)
+
+    # Two half shifts, recorded one on top of the other, add up to the full shift.
+    mir_half = mir_plain.copy()
+    mir_half.unload_data()
+    mir_half.redoppler_data(freq_shift=freq_shift / 2)
+    mir_half.redoppler_data(freq_shift=freq_shift / 2)
+    full_recpos = mir_copy.sp_data._recpos_dict
+    half_recpos = mir_half.sp_data._recpos_dict
+    assert np.array_equal(half_recpos["chan_shift"], full_recpos["chan_shift"])
+    np.testing.assert_allclose(
+        half_recpos["chan_frac"], full_recpos["chan_frac"], rtol=0, atol=1e-9
+    )
+    mir_half.load_data(load_cross=True)
+    for sphid, sp_vis in mir_copy.vis_data.items():
+        assert np.array_equal(sp_vis["flags"], mir_half.vis_data[sphid]["flags"])
+        np.testing.assert_allclose(
+            sp_vis["data"], mir_half.vis_data[sphid]["data"], rtol=1e-6, atol=1e-6
+        )
 
 
 def test_rechunk_raw_vs_vis(mir_data):
@@ -1488,13 +2514,63 @@ def test_add_overwrite(mir_data, muck_attr):
     assert mir_copy.__add__(mir_data, overwrite=True) == mir_data
 
 
-def test_add_concat_warn(mir_data, tmp_path):
+@pytest.mark.parametrize("move_ants", [False, True])
+def test_add_concat_warn(mir_data, tmp_path, move_ants):
     filepath = os.path.join(tmp_path, "add_concat_warn")
 
     with check_warnings(UserWarning, "Writing out raw data with tsys applied."):
         mir_data.write(filepath)
 
-    mir_copy = MirParser(filepath)
+    with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
+        mir_copy = MirParser(filepath)
+    if move_ants:
+        mir_data.antpos_data["xyz_pos"] += 1.0
+    with check_warnings(
+        UserWarning,
+        [
+            "Duplicate metadata found for the following attributes",
+            "These two objects contain data taken at the exact same time",
+            "Both objects do not have auto-correlation data.",
+        ],
+    ):
+        mir_copy.__iadd__(mir_data, force=True, merge=False, overwrite=move_ants)
+
+    assert mir_copy != mir_data
+    for item in mir_copy._metadata_attrs:
+        if item in ["codes_data", "antpos_data"]:
+            # Antennas keep their numbers, and with overwrite take the new positions
+            assert getattr(mir_data, item) == getattr(mir_copy, item)
+        else:
+            assert len(getattr(mir_copy, item)) == (2 * len(getattr(mir_data, item)))
+    assert np.array_equal(
+        mir_copy.eng_data["antenna"], np.tile(mir_data.eng_data["antenna"], 2)
+    )
+
+
+def test_git_hash(mir_data: MirParser, tmp_path):
+    """Verify that the builds in the gitHash file are read, written, and combined."""
+    filepath = os.path.join(tmp_path, "test_git_hash")
+    git_hash = {"dataCatcher": "0123456789abcdef" * 2 + "01234567", "setLO": None}
+
+    # The test data set was recorded before there was such a file
+    assert mir_data._git_hash == {}
+    mir_data._git_hash = git_hash.copy()
+    with check_warnings(UserWarning, "Writing out raw data with tsys applied."):
+        mir_data.write(filepath)
+
+    # Entries without a valid hash are as found in files from 2018 through 2022
+    with open(os.path.join(filepath, "gitHash")) as file:
+        assert file.read() == f"dataCatcher:\t{git_hash['dataCatcher']}\nsetLO:\t\n"
+    with open(os.path.join(filepath, "gitHash"), "a") as file:
+        file.write("setLO:\t\t`git rev-parse HEAD`\ndDSServer:\t`1J\n\n")
+
+    with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
+        mir_copy = MirParser(filepath)
+    assert mir_copy._git_hash == {**git_hash, "dDSServer": None}
+    assert mir_copy.copy()._git_hash == mir_copy._git_hash
+    assert mir_copy != mir_data
+
+    mir_data._git_hash["dataCatcher"] = None
     with check_warnings(
         UserWarning,
         [
@@ -1504,13 +2580,7 @@ def test_add_concat_warn(mir_data, tmp_path):
         ],
     ):
         mir_copy.__iadd__(mir_data, force=True, merge=False)
-
-    assert mir_copy != mir_data
-    for item in mir_copy._metadata_attrs:
-        if item == "codes_data":
-            assert mir_data.codes_data == mir_copy.codes_data
-        else:
-            assert len(getattr(mir_copy, item)) == (2 * len(getattr(mir_data, item)))
+    assert mir_copy._git_hash == {"setLO": None}
 
 
 def test_add_concat(mir_data, tmp_path):
@@ -1532,6 +2602,8 @@ def test_add_concat(mir_data, tmp_path):
         "icode",
         "ncode",
         "dataoff",
+        "delta_w",
+        "vis_fac",
         "nch",
         "iant1",
         "iant2",
@@ -1552,8 +2624,11 @@ def test_add_concat(mir_data, tmp_path):
 
     with check_warnings(UserWarning, "Writing out raw data with tsys applied."):
         mir_copy.write(filepath, overwrite=True)
-    # Read the file in so that we have a dict here to work with.
-    mir_copy.read(filepath, load_cross=True, has_auto=True)
+    # Read the file in so that we have a dict here to work with. Skip the metadata
+    # compliance step, which would otherwise regenerate fDDS from the timestamps.
+    mir_copy.read(
+        filepath, load_cross=True, has_auto=True, make_metadata_compliant=False
+    )
 
     new_obj = mir_data + mir_copy
 
@@ -1585,10 +2660,15 @@ def test_add_concat(mir_data, tmp_path):
         ["abc", 0.5, ValueError, "Kernel type of 'abc' not recognized,"],
     ],
 )
-def test_generate_chanshift_kernel_errs(kern_type, tol, err_type, err_msg):
+def test_generate_chanshift_kernel_errs(mir_data, kern_type, tol, err_type, err_msg):
     """Verify that _generate_chanshift_kernel throws errors as expected."""
     with pytest.raises(err_type, match=err_msg):
         MirParser._generate_chanshift_kernel(1.5, kern_type, tol=tol)
+
+    # Same checks are made by redoppler_data, even with no data loaded.
+    mir_data.unload_data()
+    with pytest.raises(err_type, match=err_msg):
+        mir_data.redoppler_data(kernel_type=kern_type, tol=tol)
 
 
 @pytest.mark.parametrize(
@@ -1606,9 +2686,9 @@ def test_generate_chanshift_kernel_errs(kern_type, tol, err_type, err_msg):
         ["linear", 1.3, -0.5, 1e-3, 1, [0.7, 0.3]],
         ["linear", -1.3, -0.5, 1e-3, -2, [0.3, 0.7]],
         ["cubic", -3.5, 0, 1e-3, -4, [0, 0.5, 0.5, 0]],
-        ["cubic", 1.4, 0.0, 1e-3, 1, [0.0, 0.352, 0.648, 0.0]],
-        ["cubic", 1.4, -0.5, 1e-4, 1, [-0.048, 0.424, 0.696, -0.072]],
-        ["cubic", 1.4, -1.0, 0, 1, [-0.096, 0.496, 0.744, -0.144]],
+        ["cubic", 1.4, 0.0, 1e-3, 1, [0.0, 0.648, 0.352, 0.0]],
+        ["cubic", 1.4, -0.5, 1e-4, 1, [-0.072, 0.696, 0.424, -0.048]],
+        ["cubic", 1.4, -1.0, 0, 1, [-0.144, 0.744, 0.496, -0.096]],
     ],
 )
 def test_generate_chanshift_kernel(
@@ -1817,20 +2897,121 @@ def test_chanshift_vis(check_flags, flag_adj, fwd_dir, inplace):
     assert np.all(new_dict[456]["weights"] == exp_weights)
 
 
-@pytest.mark.parametrize(
-    "filever,irec,err_type,err_msg",
-    [
-        ["2", 3, ValueError, "MIR file format < v4.0 detected,"],
-        ["4", 3, ValueError, "Receiver code 3 not recognized."],
-    ],
-)
-def test_redoppler_data_errs(mir_data, filever, irec, err_type, err_msg):
-    """Verify that redoppler_data throws errors as expected."""
-    mir_data.codes_data.set_value("code", filever, where=("v_name", "eq", "filever"))
-    mir_data.bl_data["irec"] = irec
+def _plug_and_redoppler(mir_data, fdds_chan, **kwargs):
+    """
+    Plug fDDS values (in units of a channel width) and de-doppler unit-ramp data.
 
-    with pytest.raises(err_type, match=err_msg):
-        mir_data.redoppler_data()
+    Returns the integer channel shift each spectral record actually received,
+    keyed on sphid, as measured on the data.
+    """
+    for sphid, nch in zip(
+        mir_data.sp_data["sphid"], mir_data.sp_data["nch"], strict=True
+    ):
+        mir_data.vis_data[sphid]["data"][:] = np.arange(nch)
+        mir_data.vis_data[sphid]["flags"][:] = False
+
+    # fDDS is in GHz, fres in MHz; the sign convention is that redoppler shifts
+    # the spectrum "up" by fDDS, so a positive plug moves the ramp down in index.
+    mir_data.sp_data["fDDS"] = fdds_chan * (mir_data.sp_data["fres"] / 1000)
+    mir_data.redoppler_data(**kwargs)
+
+    shifts = {}
+    for sp_rec in mir_data.sp_data:
+        data = mir_data.vis_data[sp_rec["sphid"]]["data"].real
+        nch = sp_rec["nch"]
+        # Find where the ramp landed (the unshifted part is exact)
+        shift = int(np.round(data[nch // 2] - (nch // 2)))
+        shifts[sp_rec["sphid"]] = -shift
+    return shifts
+
+
+@pytest.mark.parametrize("filever", ["2", "4", "5"])
+@pytest.mark.parametrize("lo_ratio", [1.0, 2.0])
+def test_redoppler_fix_freq(mir_data, filever, lo_ratio):
+    """
+    The stored fDDS values come out as the same fractional shift on both chains.
+
+    Through v4 the file records the DDS-level term (RxB's carrying the ratio of the
+    LOs); from v5 the sky shift, but with RxB scaled by its own Gunn multiplier
+    instead of RxA's. Cross-receiver products (full-pol tracks) carry RxA's value.
+    """
+    mir_data.codes_data.set_value("code", filever, where=("v_name", "eq", "filever"))
+    bl_data = mir_data.bl_data
+    rxb = (bl_data["ant1rx"] == 1) & (bl_data["ant2rx"] == 1)
+    # Turn one of the RxB baselines into a cross-receiver product
+    cross = np.zeros_like(rxb)
+    cross[np.where(rxb)[0][:1]] = True
+    mir_data.bl_data["ant1rx"] = np.where(cross, 0, bl_data["ant1rx"])
+    rxb &= ~cross
+
+    sp_rxb = np.isin(mir_data.sp_data["blhid"], bl_data["blhid"][rxb])
+    sp_cross = np.isin(mir_data.sp_data["blhid"], bl_data["blhid"][cross])
+    chunks = mir_data.sp_data["corrchunk"] != 0
+    mir_data.sp_data["gunnLO"] = mir_data.sp_data["gunnLO"] * np.where(
+        sp_rxb, lo_ratio, 1.0
+    )
+
+    # Aim for a shift of 2 channels on RxA (230, x2), 2 * lo_ratio on RxB (240, x3)
+    if filever in ("2", "4"):
+        plug = 1.0 * np.where(sp_rxb, lo_ratio, 1.0)
+    else:
+        plug = 2.0 * np.where(sp_rxb, lo_ratio * 3 / 2, 1.0)
+    shifts = _plug_and_redoppler(mir_data, plug * chunks)
+
+    for sp_rec in mir_data.sp_data:
+        sphid = sp_rec["sphid"]
+        if sp_rec["corrchunk"] == 0:
+            assert shifts[sphid] == 0
+        elif sphid in mir_data.sp_data["sphid"][sp_rxb]:
+            assert shifts[sphid] == 2 * lo_ratio
+        else:
+            assert shifts[sphid] == 2
+    assert np.any(sp_cross)
+
+
+@pytest.mark.parametrize("filever", ["4", "5"])
+@pytest.mark.parametrize(
+    "scenario", ["230", "240", "both_unknown", "rxb_unknown", "single_unknown"]
+)
+def test_redoppler_receivers(mir_data, filever, scenario):
+    """
+    RxA alone is corrected with its own multiplier, and nothing is otherwise.
+
+    Every file version needs RxA's Gunn multiplier to fix up the recorded values, so
+    a selection with no pure-RxA records, or one where the multiplier is not known for
+    a receiver, has no way of determining the correction (and is skipped w/ a warning).
+    """
+    mir_data.codes_data.set_value("code", filever, where=("v_name", "eq", "filever"))
+    if scenario in ["230", "240", "single_unknown"]:
+        mir_data.select(where=("rec", "eq", "240" if scenario == "240" else "230"))
+    elif scenario == "both_unknown":
+        # Every baseline on a receiver code with no known multiplier
+        mir_data.bl_data["irec"] = 3
+    if "unknown" in scenario:
+        icode = 0 if scenario == "single_unknown" else 3
+        mir_data.codes_data.set_value(
+            "code", "999", where=[("v_name", "eq", "rec"), ("icode", "eq", icode)]
+        )
+
+    # DDS-level values through v4 need x2 for the 230; from v5 they're already right
+    plug = (1.0 if filever == "4" else 2.0) * (mir_data.sp_data["corrchunk"] != 0)
+    exp_shift = 2 if scenario == "230" else 0
+    with check_warnings(
+        None if exp_shift else UserWarning,
+        None if exp_shift else "Unable to determine appropriate frequency shift due to",
+    ):
+        shifts = _plug_and_redoppler(mir_data, plug)
+    for sp_rec in mir_data.sp_data:
+        assert shifts[sp_rec["sphid"]] == (exp_shift if sp_rec["corrchunk"] else 0)
+
+
+def test_redoppler_no_fix(mir_data):
+    """fix_freq=False applies the recorded values without any version handling."""
+    mir_data.codes_data.set_value("code", "4", where=("v_name", "eq", "filever"))
+    chunks = mir_data.sp_data["corrchunk"] != 0
+    shifts = _plug_and_redoppler(mir_data, 1.0 * chunks, fix_freq=False)
+    for sp_rec in mir_data.sp_data:
+        assert shifts[sp_rec["sphid"]] == (1 if sp_rec["corrchunk"] else 0)
 
 
 @pytest.mark.parametrize("plug_vals", [True, False])
@@ -1838,9 +3019,6 @@ def test_redoppler_data_errs(mir_data, filever, irec, err_type, err_msg):
 @pytest.mark.parametrize("use_raw", [True, False])
 def test_redoppler_data(mir_data, plug_vals, diff_rx, use_raw):
     """Verify that redoppler_data behaves as expected."""
-    # We have to spoof the filever because the test file is technically v3
-    mir_data.codes_data.set_value("code", "4", where=("v_name", "eq", "filever"))
-
     if use_raw:
         mir_data.raw_data = mir_data._convert_vis_to_raw(mir_data.vis_data)
         mir_data.vis_data = None
@@ -1863,17 +3041,17 @@ def test_redoppler_data(mir_data, plug_vals, diff_rx, use_raw):
             mir_data.vis_data[sphid]["flags"][:] = False
 
     rxb_blhids = mir_data.bl_data["blhid"][mir_data.bl_data["ant1rx"] == 1]
+    sp_rxb = np.isin(mir_data.sp_data["blhid"], rxb_blhids)
 
     freq_shift = (
         (139.6484375e-6)
-        * (1 + (diff_rx & np.isin(mir_data.sp_data["blhid"], rxb_blhids)))
+        * (1 + (diff_rx & sp_rxb))
         * (mir_data.sp_data["corrchunk"] != 0)
     )
 
     if plug_vals:
-        # Note we need the factor of two here now to simulate the an error
-        # that is currently present
-        # TODO: Remove this once the underlying issue is fixed.
+        # The test file is v3, whose fDDS values are the DDS-level term: the shift
+        # divided by the Gunn multiplier of the 230 receiver (2).
         mir_data.sp_data["fDDS"] = -(freq_shift / 2)
         freq_shift = None
 
@@ -1935,24 +3113,27 @@ def test_fix_acdata(mir_data):
     mir_data.ac_data._mask = np.tile(mir_data.ac_data._mask, 2)
     mir_data.ac_data._set_header_key_index_dict()
 
+    # Give each integration its own fDDS, which should be carried over per integration.
+    bl_inhid = dict(zip(*mir_data.bl_data[["blhid", "inhid"]], strict=True))
+    mir_data.sp_data._data["fDDS"] = [
+        bl_inhid[key] for key in mir_data.sp_data["blhid"]
+    ]
+
     # Finally, call fix_acdata, which should (among other things), appropriately fill
-    # in the frequency information.
-    mir_data._fix_acdata()
+    # in the frequency information. Here fsky and fres now differ between integrations,
+    # where it should be static, so we expect a warning and the median value.
+    with check_warnings(
+        UserWarning, match="not uniform where expected \\(fres, fsky\\)"
+    ):
+        mir_data._fix_acdata()
 
-    # Now check that fsky is correctly set
+    fsky_med = (mir_data.sp_data["fsky"][11:15] + mir_data.sp_data["fsky"][1:5]) / 2
     assert np.array_equal(
-        mir_data.ac_data["fsky"][:16],
-        np.tile(np.repeat(mir_data.sp_data["fsky"][11:15], 2), 2),
+        mir_data.ac_data["fsky"][:16], np.tile(np.repeat(fsky_med, 2), 2)
     )
-    assert np.array_equal(
-        mir_data.ac_data["fsky"][16:],
-        np.tile(np.repeat(mir_data.sp_data["fsky"][1:5], 2), 2),
-    )
-
-    # Make sure these values are actually different
-    assert np.all(
-        ~np.isin(mir_data.ac_data["fsky"][:16], mir_data.sp_data["fsky"][1:5])
-    )
+    assert np.array_equal(mir_data.ac_data["fsky"][16:], mir_data.ac_data["fsky"][:16])
+    assert np.all(mir_data.ac_data["fDDS"][:16] == 1)
+    assert np.all(mir_data.ac_data["fDDS"][16:] == 2)
 
 
 @pytest.mark.parametrize(
@@ -2002,43 +3183,106 @@ def test_mir_save_restore_mask_loop(mir_data: MirParser):
 @pytest.mark.parametrize("from_file", [False, True])
 def test_mir_fix_v3_noop(mir_data, from_file):
     # The test file is already v3, so this should be identical
-    if from_file:
-        mir_copy = MirParser(
-            mir_data.filepath,
-            make_v3_compliant=True,
-            nchunks=8,
-            has_auto=True,
-            load_auto=True,
-            load_cross=True,
-        )
-    else:
-        mir_copy = mir_data.copy()
-        mir_copy._make_v3_compliant()
+    with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
+        if from_file:
+            mir_copy = MirParser(
+                mir_data.filepath,
+                make_metadata_compliant=True,
+                nchunks=8,
+                has_auto=True,
+                load_auto=True,
+                load_cross=True,
+            )
+        else:
+            mir_copy = mir_data.copy()
+            mir_copy._make_v4_compliant()
 
     assert mir_copy == mir_data
 
 
-@pytest.mark.parametrize("muck_antrx", [False, True])
-@pytest.mark.parametrize("muck_corrchunk", [False, True])
-def test_mir_fix_v3(mir_data, muck_antrx, muck_corrchunk):
-    mir_data = MirParser()._load_test_data(has_auto=True)
+@pytest.mark.parametrize(
+    "muck_antrx,muck_corrchunk,zero_bl,filever",
+    [[False, False, False, "2"], [True, True, True, "1"]],
+)
+def test_mir_fix_v3(muck_antrx, muck_corrchunk, zero_bl, filever):
+    with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
+        mir_data = MirParser()._load_test_data(has_auto=True)
     mir_copy = mir_data.copy()
-    mir_copy.codes_data._data[0]["code"] = "2"
+    if filever == "1":
+        # v1 files predate the filever code
+        mir_copy.codes_data._data[0]["v_name"] = "nofilever"
+    else:
+        mir_copy.codes_data._data[0]["code"] = "2"
+    # delta_w and vis_fac were spare values in older files, and some carry garbage
+    mir_copy.bl_data["delta_w"] = 1e300
+    mir_copy.sp_data["vis_fac"] = 1e30
     if muck_antrx:
         mir_copy.bl_data["ant1rx"] = mir_copy.bl_data["ant2rx"] = 0
 
     if muck_corrchunk:
         mir_copy.sp_data["corrchunk"] = 0
 
-    with check_warnings(UserWarning, "Pre v.3 MIR file format detected"):
-        mir_copy._make_v3_compliant()
+    if zero_bl:
+        # Make one record a zero-length baseline, alongside a good one in its sideband
+        for item, val in [("iant2", 1), ("isb", 0), ("u", 0), ("v", 0), ("w", 0)]:
+            mir_copy.bl_data.set_value(item, val, index=[2])
 
-    assert mir_copy.codes_data["filever"] == ["2"]
+    with check_warnings(
+        UserWarning,
+        [
+            "Pre v.3 MIR file format detected",
+            "fall outside the archived doppler-tracking record",
+        ],
+    ):
+        mir_copy._make_v4_compliant()
+
+    if filever == "1":
+        # The crosses come out sqrt(2) smaller, whether unpacked or converted from raw,
+        # whereas records w/ a factor of zero (i.e., none) come out as they are.
+        vis_fac = mir_copy.sp_data["vis_fac"]
+        assert np.all(vis_fac == np.float32(0.5**0.5))
+        vis_fac[1::2] = 0
+        mir_copy.sp_data["vis_fac"] = vis_fac
+        exp_fac = dict(
+            zip(
+                mir_copy.sp_data["sphid"],
+                np.where(vis_fac == 0, 1, vis_fac),
+                strict=True,
+            )
+        )
+        mir_copy.load_data(load_cross=True)
+        vis_data = copy.deepcopy(mir_copy.vis_data)
+        mir_copy.load_data(load_raw=True)
+        with check_warnings(UserWarning, match="Converting previously loaded data"):
+            mir_copy.load_data(load_cross=True, allow_conversion=True)
+        conv_data = copy.deepcopy(mir_copy.vis_data)
+        mir_copy.sp_data["vis_fac"] = 0
+        mir_copy.unload_data()
+        mir_copy.load_data(load_cross=True)
+        for sphid, sp_vis in mir_copy.vis_data.items():
+            for vis in (vis_data, conv_data):
+                assert np.allclose(
+                    vis[sphid]["data"],
+                    sp_vis["data"] * exp_fac[sphid],
+                    rtol=1e-6,
+                    atol=0,
+                )
+        mir_copy.unload_data()
+        mir_copy.codes_data._data[0]["v_name"] = "filever"
+    else:
+        assert np.all(mir_copy.sp_data["vis_fac"] == 0)
+        assert mir_copy.codes_data["filever"] == ["2"]
     mir_copy.codes_data._data[0]["code"] = "3"
 
     for item in ["lst", "ara", "adec", "mjd"]:
         assert np.isclose(mir_copy.in_data[item], mir_data.in_data[item], atol=3e-4)
         mir_copy.in_data[item] = mir_data.in_data[item]
+
+    if zero_bl:
+        for item in ["iant2", "isb", "u", "v", "w"]:
+            if item in ["u", "v", "w"]:
+                assert mir_copy.bl_data[item][2] == 0
+            mir_copy.bl_data.set_value(item, mir_data.bl_data[item][2], index=[2])
 
     # Check that stuff is within the single precision limit, since that's what the
     # uvw values are stored in.
@@ -2178,9 +3422,9 @@ def test_mir_remember_me_bl_data(mir_data):
 
     assert np.all(mir_data.bl_data["iblcd"] == 2)
 
-    assert np.all(mir_data.bl_data["spareint1"] == 0)
+    assert np.all(mir_data.bl_data["sptsys1_offset"] == 0)
 
-    assert np.all(mir_data.bl_data["spareint2"] == 0)
+    assert np.all(mir_data.bl_data["sptsys2_offset"] == 0)
 
     assert np.all(mir_data.bl_data["spareint3"] == 0)
 
@@ -2192,7 +3436,7 @@ def test_mir_remember_me_bl_data(mir_data):
 
     assert np.all(mir_data.bl_data["wtave"] == 0.0)
 
-    assert np.all(mir_data.bl_data["sparedbl4"] == 0.0)
+    assert np.all(mir_data.bl_data["delta_w"] == 0.0)
 
     assert np.all(mir_data.bl_data["sparedbl5"] == 0.0)
 
@@ -2317,7 +3561,7 @@ def test_mir_remember_me_sp_data(mir_data):
 
     assert np.all(mir_data.sp_data["tsys2"] == 0.0)
 
-    assert np.all(mir_data.sp_data["sparedbl4"] == 0.0)
+    assert np.all(mir_data.sp_data["vis_fac"] == 0)
 
     assert np.all(mir_data.sp_data["sparedbl5"] == 0.0)
 
@@ -2351,12 +3595,14 @@ def test_mir_parser_read_path_vs_str():
     from pathlib import Path
 
     sma_data_path = str(fetch_data("sma_mir"))
-    sma_str_init = MirParser(
-        sma_data_path, load_cross=True, load_auto=True, has_auto=True
-    )
-    sma_path_init = MirParser(
-        Path(sma_data_path), load_cross=True, load_auto=True, has_auto=True
-    )
+    with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
+        sma_str_init = MirParser(
+            sma_data_path, load_cross=True, load_auto=True, has_auto=True
+        )
+    with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
+        sma_path_init = MirParser(
+            Path(sma_data_path), load_cross=True, load_auto=True, has_auto=True
+        )
     assert sma_str_init == sma_path_init
 
 
@@ -2368,8 +3614,81 @@ def test_mir_parser_missing_auto_rx(mir_data):
     mir_data.bl_data["ant1rx"] = 0
     mir_data.bl_data["ant2rx"] = 0
 
-    # Call the "fix"
-    mir_data._fix_acdata()
+    # Call the "fix", which warns since both receivers' irec values now sit under rx 0
+    with check_warnings(UserWarning, match="not uniform where expected \\(irec\\)"):
+        mir_data._fix_acdata()
 
     # Verify that every other entry is flagged, which means no data for that rx
     assert np.array_equal(mir_data.ac_data._mask, [True, False] * 8)
+
+
+@pytest.mark.parametrize("use_mask", [True, False])
+@pytest.mark.parametrize(
+    "rx,fields", [(None, ["tsys", "tsys_rx2"]), (0, ["tsys"]), (1, ["tsys_rx2"])]
+)
+def test_fix_tsys(mir_data: MirParser, rx, fields, use_mask):
+    """Test that fix_tsys takes the median of the good antennas, per receiver."""
+    mir_data.unload_data()
+    # The test data have two antennas and one integration, so make it six and two.
+    eng_data = mir_data.eng_data
+    eng_data._data = np.repeat(eng_data._data[:1], 12)
+    eng_data._mask = np.ones(12, dtype=bool)
+    eng_data._data["inhid"] = np.repeat([1, 2], 6)
+    eng_data._data["antenna"] = np.tile(np.arange(1, 7), 2)
+    eng_data._set_header_key_index_dict()
+
+    # Antenna 1 gets fixed, antenna 2 is out of range, and the rest are an even number
+    # of values, so the median is the mean of the middle two.
+    good_vals = np.array([1.0, 9000.0, 200.0, 300.0, 500.0, 800.0])
+    tsys_arr = np.concatenate([good_vals, good_vals * 1.5])
+    eng_data._data["tsys"] = tsys_arr
+    eng_data._data["tsys_rx2"] = tsys_arr * 2.0
+
+    # Deselect antenna 3 in the first integration and antenna 1 in the second, which
+    # w/ the mask used don't count toward the median or get fixed, respectively.
+    eng_data._mask[[2, 6]] = False
+    mir_data.fix_tsys([1], rx=rx, use_mask=use_mask)
+    eng_data._mask[:] = True
+    for field, scale in [("tsys", 1.0), ("tsys_rx2", 2.0)]:
+        expected = tsys_arr * scale
+        if field in fields:
+            first_vals = good_vals[3:] if use_mask else good_vals[2:]
+            expected[0] = np.median(first_vals * scale)
+            if not use_mask:
+                expected[6] = np.median(good_vals[2:] * 1.5 * scale)
+        assert np.allclose(eng_data[field], expected, rtol=1e-6)
+
+    # The measured values aren't lost
+    eng_data.reset_values()
+    assert np.allclose(eng_data["tsys"], tsys_arr)
+
+
+def test_fix_tsys_no_good_ants(mir_data: MirParser):
+    """Test that an integration with nothing to take a median of flags on load."""
+    mir_data.unload_data()
+    mir_data.eng_data["tsys"] = 0.0
+    mir_data.eng_data["tsys_rx2"] = 0.0
+    mir_data.fix_tsys(mir_data.eng_data["antenna"][:1])
+    assert np.all(mir_data.eng_data["tsys"] == 0.0)
+    _, _, flag_arr = mir_data._get_tsys_norm()
+    assert np.all(flag_arr)
+
+
+def test_fix_tsys_loaded(mir_data: MirParser):
+    """Test that data loaded w/ tsys applied are renormalized, and can be undone."""
+    antennas = mir_data.eng_data["antenna"][:1]
+    expected = mir_data.copy()
+    expected.unload_data()
+    expected.fix_tsys(antennas)
+    expected.load_data(load_cross=True)
+
+    assert mir_data._tsys_applied
+    mir_data.fix_tsys(antennas)
+    assert mir_data._tsys_applied
+    for invert in [False, True]:
+        if invert:
+            mir_data.apply_tsys(invert=True)
+            expected.apply_tsys(invert=True)
+        for sphid, vis_dict in mir_data.vis_data.items():
+            for key in ["data", "weights", "flags"]:
+                assert np.allclose(vis_dict[key], expected.vis_data[sphid][key])
