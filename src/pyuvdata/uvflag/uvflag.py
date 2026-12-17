@@ -3521,6 +3521,12 @@ class UVFlag(UVBase):
                     if param_value.ndim != current_shapes_ndim[self.type]:
                         setattr(self, param, np.squeeze(param_value, axis=1))
 
+                # h5py returns structured arrays, so restore the recarray view
+                for param in self._data_params:
+                    param_value = getattr(self, param)
+                    if param_value.dtype.names is not None:
+                        setattr(self, param, param_value.view(np.recarray))
+
                 self.freq_array = header["freq_array"][()]
                 # older save files may have the old spw-axis, squeeze that now
                 if self.freq_array.ndim > 1:
@@ -3662,6 +3668,14 @@ class UVFlag(UVBase):
 
                 if "label" in header:
                     self.label = header["label"][()].decode("utf8")
+
+                if "provenance" in header:
+                    provenance = header["provenance"][()]
+                    if isinstance(provenance, bytes):
+                        self.provenance = provenance.decode("utf8")
+                    else:
+                        self.provenance = [name.decode("utf8") for name in provenance]
+                self._set_provenance()
 
                 polarization_array = header["polarization_array"][()]
                 if isinstance(polarization_array[0], np.bytes_):
@@ -3875,8 +3889,12 @@ class UVFlag(UVBase):
                 hdf5_utils.write_extra_keywords(self.extra_keywords, header)
 
             header["history"] = np.bytes_(self.history)
-
             header["label"] = np.bytes_(self.label)
+
+            if self.provenance is None or isinstance(self.provenance, str):
+                header["provenance"] = np.bytes_(self.provenance or "")
+            else:
+                header["provenance"] = np.asarray(self.provenance, dtype=np.bytes_)
 
             if self.type == "baseline":
                 header["Nblts"] = self.Nblts
