@@ -700,18 +700,17 @@ class UVFlag(UVBase):
 
         if self.provenance is None or isinstance(self.provenance, str):
             self.multi = False
-            self.Nflags = 1
             self._provenance.form = "str"
             self._provenance.strict_type = True
             self._metric_array.expected_type = float_type
             self._flag_array.expected_type = bool_type
         else:  # Here: metric_array and flag_array are recarrays
             self.multi = True
-            self.Nflags = len(self.provenance)
-            self._provenance.form = (self.Nflags,)
+            num_arrs = len(self.provenance)
+            self._provenance.form = (num_arrs,)
             self._provenance.strict_type = False
-            self._metric_array.expected_type = [float_type] * self.Nflags
-            self._flag_array.expected_type = [bool_type] * self.Nflags
+            self._metric_array.expected_type = [float_type] * num_arrs
+            self._flag_array.expected_type = [bool_type] * num_arrs
 
     def _init_mode_array(self, shape):
         """Initialize a zeroed flag_array or metric_array of the given shape.
@@ -833,6 +832,75 @@ class UVFlag(UVBase):
             self.history += f"Added {label}: " + ", ".join(added) + ". "
         if overwritten:
             self.history += f"Overwrote {label}: " + ", ".join(overwritten) + ". "
+
+    def _remove_mode_array(self, provenance=None):
+        """
+        Remove columns from the flag_array or metric_array, depending on the mode.
+
+        Shared by remove_flags and remove_metrics. If one column is left, the
+        object becomes a single object again. If none are left, the array is reset
+        to zeros and the provenance to an empty string, as on a new object.
+
+        Parameters
+        ----------
+        provenance : str or array-like of str, optional
+            Name(s) of the array(s) to remove. If None, all of them are removed,
+            with a warning.
+
+        """
+        if self.mode == "flag":
+            current, dtype, label = self.flag_array, np.bool_, "flags"
+        else:
+            current, dtype, label = self.metric_array, np.float64, "metrics"
+
+        if self.multi:
+            old_names = list(self.provenance)
+        else:
+            old_names = [self.provenance]
+
+        if provenance is None:
+            remove_names = old_names
+        elif isinstance(provenance, str):
+            remove_names = [provenance]
+        else:
+            remove_names = list(provenance)
+
+        missing = [name for name in remove_names if name not in old_names]
+        if missing:
+            raise ValueError(f"There are no {label} with provenance: {missing}")
+
+        keep_names = [name for name in old_names if name not in remove_names]
+        shape = current.shape
+
+        if not keep_names:
+            if provenance is None:
+                msg = f"No provenance was given, so all {label} are removed."
+            else:
+                msg = f"All {label} are removed."
+            warnings.warn(msg + " They are reset as on a new object.")
+            self.provenance = ""
+            new_array = np.zeros(shape, dtype=dtype)
+        elif len(keep_names) == 1:
+            # one column left, so back to a single object
+            self.provenance = keep_names[0]
+            new_array = np.array(current[keep_names[0]], dtype=dtype)
+        else:
+            self.provenance = keep_names
+            columns = [(name, dtype) for name in keep_names]
+            new_array = np.zeros(shape, dtype=columns).view(np.recarray)
+            for name in keep_names:
+                new_array[name] = current[name]
+
+        self._set_provenance()
+        if self.mode == "flag":
+            self.flag_array = new_array
+        else:
+            self.metric_array = new_array
+
+        if provenance is None:
+            self.history += f"Removed all {label}. "
+        else:
+            self.history += f"Removed {label}: " + ", ".join(remove_names) + ". "
 
     def _set_type_antenna(self):
         """Set the type and required properties consistent with an antenna object."""
@@ -2208,6 +2276,90 @@ class UVFlag(UVBase):
             )
 
         self._add_mode_array(provenance, metric_array)
+
+        if run_check:
+            self.check(
+                check_extra=check_extra, run_check_acceptability=run_check_acceptability
+            )
+
+    def remove_flags(
+        self,
+        provenance=None,
+        *,
+        run_check=True,
+        check_extra=True,
+        run_check_acceptability=True,
+    ):
+        """
+        Remove one or more flag arrays from a flag mode object.
+
+        If one flag array is left, the object becomes a single object again. If
+        none are left, the flags are reset to all False and the provenance to an
+        empty string.
+
+        Parameters
+        ----------
+        provenance : str or array-like of str, optional
+            Name(s) of the flag array(s) to remove. If None, all flags are
+            removed, with a warning.
+        run_check : bool
+            Option to check for the existence and proper shapes of parameters
+            after removing the flags.
+        check_extra : bool
+            Option to check optional parameters as well as required ones.
+        run_check_acceptability : bool
+            Option to check acceptable range of the values of parameters after
+            removing the flags.
+
+        """
+        if self.mode != "flag":
+            raise ValueError(
+                "remove_flags can only be used on flag mode UVFlag objects."
+            )
+
+        self._remove_mode_array(provenance)
+
+        if run_check:
+            self.check(
+                check_extra=check_extra, run_check_acceptability=run_check_acceptability
+            )
+
+    def remove_metrics(
+        self,
+        provenance=None,
+        *,
+        run_check=True,
+        check_extra=True,
+        run_check_acceptability=True,
+    ):
+        """
+        Remove one or more metric arrays from a metric mode object.
+
+        If one metric array is left, the object becomes a single object again. If
+        none are left, the metrics are reset to zeros and the provenance to an
+        empty string. The weights_array is not changed.
+
+        Parameters
+        ----------
+        provenance : str or array-like of str, optional
+            Name(s) of the metric array(s) to remove. If None, all metrics are
+            removed, with a warning.
+        run_check : bool
+            Option to check for the existence and proper shapes of parameters
+            after removing the metrics.
+        check_extra : bool
+            Option to check optional parameters as well as required ones.
+        run_check_acceptability : bool
+            Option to check acceptable range of the values of parameters after
+            removing the metrics.
+
+        """
+        if self.mode != "metric":
+            raise ValueError(
+                "remove_metrics can only be used on metric mode UVFlag objects."
+            )
+
+        self._remove_mode_array(provenance)
 
         if run_check:
             self.check(
