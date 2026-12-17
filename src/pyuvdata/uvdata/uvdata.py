@@ -8859,9 +8859,9 @@ class UVData(UVBase):
             failed with a MirPackdataError).
         mir_hook : callable
             Function to call on the `MirParser` object of each MIR folder once its
-            metadata are loaded, which can modify the object in place (e.g., to correct
-            known issues with the metadata). When reading several folders, this happens
-            before they are combined. Anything returned is ignored. Default is None.
+            metadata are read from disk, before anything is derived from them. Note that
+            this should only be used by advanced users, and is generally not needed for
+            typical applications. Default is None.
         metadata_only : bool
             Option to load metadata only (no visibilities). Default is False.
         run_check : bool

@@ -184,6 +184,7 @@ class MirParser:
         load_raw=False,
         flag_bad_records=True,
         fix_int_dict=False,
+        mir_hook=None,
     ) -> MirParser:
         """
         Initialize a MirParser object.
@@ -237,6 +238,12 @@ class MirParser:
             If set to True, scan the integration headers at read-in and repair where
             necessary. Default is False, generally not needed (unless a prior read
             failed with a MirPackdataError).
+        mir_hook : callable
+            Function to call on the object once the metadata are read from disk, but
+            before anything is derived from them (e.g., making the metadata compliant,
+            indexing the auto-correlations, flagging bad records), which can modify the
+            metadata in place (e.g., to correct known issues with them). Anything
+            returned is ignored. Default is None.
         """
         self.in_data = MirInData()
         self.bl_data = MirBlData()
@@ -302,6 +309,7 @@ class MirParser:
                 load_raw=load_raw,
                 flag_bad_records=flag_bad_records,
                 fix_int_dict=fix_int_dict,
+                mir_hook=mir_hook,
             )
 
     def _load_test_data(self, **kwargs) -> MirParser:
@@ -2913,6 +2921,7 @@ class MirParser:
         load_raw=False,
         flag_bad_records=True,
         fix_int_dict=False,
+        mir_hook=None,
     ):
         """
         Read in all files from a mir data set into predefined numpy datatypes.
@@ -2969,6 +2978,12 @@ class MirParser:
             If set to True, scan the integration headers at read-in and repair where
             necessary. Default is False, generally not needed (unless a prior read
             failed with a MirPackdataError).
+        mir_hook : callable
+            Function to call on the object once the metadata are read from disk, but
+            before anything is derived from them (e.g., making the metadata compliant,
+            indexing the auto-correlations, flagging bad records), which can modify the
+            metadata in place (e.g., to correct known issues with them). Anything
+            returned is ignored. Default is None.
         """
         if make_v3_compliant is not None:
             warnings.warn(
@@ -3031,6 +3046,13 @@ class MirParser:
         with ThreadPoolExecutor(max_workers=len(attr_list)) as pool:
             list(pool.map(lambda attr: attr.read(filepath), attr_list))
 
+        # Note where the data came from, and call the hook now (if there is one), such
+        # that everything below works with the metadata as it leaves them.
+        self.filepath = filepath
+        self._git_hash = self._read_git_hash(filepath)
+        if mir_hook is not None:
+            mir_hook(self)
+
         # This indexes the "main" file that contains all the visibilities, to make
         # it faster to read in the data.
         file_dict = {}
@@ -3084,8 +3106,6 @@ class MirParser:
             }
 
         self._file_dict = {filepath: file_dict}
-        self.filepath = filepath
-        self._git_hash = self._read_git_hash(filepath)
 
         # Finally, if we've specified a COMPASS solution, load that now as well.
         self.read_compass_solns(filename=compass_soln, redux_flags=redux_flags)

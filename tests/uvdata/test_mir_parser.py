@@ -1364,6 +1364,32 @@ def test_update(mir_data: MirParser, tmp_path, first_read, read_partial):
     assert mir_data == full_data
 
 
+def test_read_mir_hook(mir_data: MirParser):
+    """Verify that the hook is given the metadata as recorded, ahead of their use."""
+    seen = {}
+
+    def drop_baseline(mir_hook_data):
+        # Where the metadata came from is known, but nothing is indexed as of yet
+        seen["filepath"] = mir_hook_data.filepath
+        seen["git_hash"] = mir_hook_data._git_hash
+        seen["file_dict"] = mir_hook_data._file_dict
+        for field in ["u", "v", "w"]:
+            mir_hook_data.bl_data._data[field][0] = 0.0
+
+    warn_msg = [*V4_COMPLIANCE_WARNINGS, "spectral records flagged due to baseline"]
+    with check_warnings(UserWarning, match=warn_msg):
+        mir_copy = MirParser(mir_data.filepath, mir_hook=drop_baseline)
+    assert seen == {"filepath": mir_data.filepath, "git_hash": {}, "file_dict": {}}
+
+    # The change made by the hook is what the flagging of bad records went by, and
+    # it is not undone by a reset.
+    is_bad = mir_copy.sp_data["blhid"] == mir_copy.bl_data["blhid"][0]
+    assert np.array_equal((mir_copy.sp_data["flags"] & 2097152) != 0, is_bad)
+    assert not (mir_data.sp_data["flags"] & 2097152).any()
+    mir_copy.reset()
+    assert mir_copy.bl_data["u"][0] == 0.0
+
+
 def test_read_make_v3_compliant_deprecated():
     with check_warnings(
         [DeprecationWarning, UserWarning, UserWarning],

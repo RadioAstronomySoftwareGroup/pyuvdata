@@ -267,9 +267,9 @@ class Mir(UVData):
         if isinstance(filepath, list):
             mir_data = None
             for file in filepath:
-                next_data = MirParser(filepath=file, fix_int_dict=fix_int_dict)
-                if mir_hook is not None:
-                    mir_hook(next_data)
+                next_data = MirParser(
+                    filepath=file, fix_int_dict=fix_int_dict, mir_hook=mir_hook
+                )
                 mir_data = next_data if mir_data is None else (mir_data + next_data)
 
             mir_data.read_compass_solns(filename=compass_soln, redux_flags=redux_flags)
@@ -279,9 +279,8 @@ class Mir(UVData):
                 compass_soln=compass_soln,
                 redux_flags=redux_flags,
                 fix_int_dict=fix_int_dict,
+                mir_hook=mir_hook,
             )
-            if mir_hook is not None:
-                mir_hook(mir_data)
 
         if fix_tsys is not None:
             for rx, antennas in fix_tsys.items():

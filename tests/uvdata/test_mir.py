@@ -778,7 +778,7 @@ def test_split_tuning_pol_codes(mir_data, labels, ipol):
 def test_mir_hook(tmp_path):
     """
     Test that the function given as mir_hook is called on the MirParser object of each
-    folder, before they are combined and before the metadata are put to use.
+    folder, once its metadata are read and before they are put to use.
     """
     filepath = fetch_data("sma_mir")
     seen = []
@@ -791,7 +791,8 @@ def test_mir_hook(tmp_path):
     plain, hooked = UVData(), UVData()
     plain.read_mir(filepath)
     hooked.read_mir(filepath, mir_hook=double_tsys)
-    assert seen == [(os.path.abspath(filepath), 1)]
+    # (the folder is known, but nothing in it has been indexed yet)
+    assert seen == [(os.path.abspath(filepath), 0)]
     assert np.allclose(hooked.data_array, 2.0 * plain.data_array)
     assert np.allclose(hooked.nsample_array, plain.nsample_array / 4.0)
 
@@ -807,7 +808,7 @@ def test_mir_hook(tmp_path):
     seen.clear()
     plain.read_mir([filepath, later], run_check=False)
     hooked.read_mir([filepath, later], run_check=False, mir_hook=double_tsys)
-    assert seen == [(os.path.abspath(filepath), 1), (later, 1)]
+    assert seen == [(os.path.abspath(filepath), 0), (later, 0)]
     assert hooked.Ntimes == 2
     assert np.allclose(hooked.data_array, 2.0 * plain.data_array)
 
