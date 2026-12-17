@@ -3846,7 +3846,6 @@ class UVFlag(UVBase):
         indata,
         *,
         mode="metric",
-        provenance="",
         copy_flags=False,
         waterfall=False,
         history="",
@@ -3864,9 +3863,6 @@ class UVFlag(UVBase):
         mode : {"metric", "flag"}, optional
             The mode determines whether the object has a floating point metric_array
             or a boolean flag_array.
-        provenance : str or array-like of str, optional
-            String specifying the provenance of the metric/flag array(s). Passing in an
-            arraylike of str internally sets the UVFlag object in "multi" mode.
         copy_flags : bool, optional
             Whether to copy flags from indata to new UVFlag object
         waterfall : bool, optional
@@ -3903,7 +3899,15 @@ class UVFlag(UVBase):
                 + (", ").join(self._mode.acceptable_vals)
             )
 
-        self.provenance = provenance
+        # TODO: Update uvd to save multiple flags/metrics with provenance?
+        try:
+            self.provenance = indata.provenance
+        except AttributeError:
+            warnings.warn(
+                f"The input {type(indata).__name__} object has no provenance, so the "
+                "UVFlag provenance is set to an empty string."
+            )
+            self.provenance = ""
         self._set_provenance()
 
         self.Nfreqs = indata.Nfreqs
@@ -3967,9 +3971,9 @@ class UVFlag(UVBase):
                         )
                         self._set_mode_flag()
                 else:  # self.multi
-                    raise NotImplementedError(
-                        "TODO: UVData cannot currently save multiple flag arrays."
-                    )
+                    # TODO: Update uvd to save multiple flags/metrics with provenance?
+                    # (this else statement is never hit w/o it)
+                    raise NotImplementedError()
 
             else:
                 self._init_mode_array(shape=(self.Nblts, self.Nfreqs, self.Npols))
@@ -4000,7 +4004,6 @@ class UVFlag(UVBase):
         indata,
         *,
         mode="metric",
-        provenance="",
         copy_flags=False,
         waterfall=False,
         history="",
@@ -4063,7 +4066,15 @@ class UVFlag(UVBase):
                 + (", ").join(self._mode.acceptable_vals)
             )
 
-        self.provenance = provenance
+        # TODO: Update uvcal to save multiple flags/metrics with provenance?
+        try:
+            self.provenance = indata.provenance
+        except AttributeError:
+            warnings.warn(
+                f"The input {type(indata).__name__} object has no provenance, so the "
+                "UVFlag provenance is set to an empty string."
+            )
+            self.provenance = ""
         self._set_provenance()
 
         self.Nfreqs = indata.Nfreqs
@@ -4121,9 +4132,9 @@ class UVFlag(UVBase):
                         )
                         self._set_mode_flag()
                 else:  # self.multi
-                    raise NotImplementedError(
-                        "TODO: UVCal cannot currently save multiple flag arrays."
-                    )
+                    # TODO: Update uvd to save multiple flags/metrics with provenance?
+                    # (this else statement is never hit w/o it)
+                    raise NotImplementedError()
 
             else:
                 self._init_mode_array(
