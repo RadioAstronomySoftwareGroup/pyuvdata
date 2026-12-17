@@ -642,11 +642,26 @@ class UVFlag(UVBase):
         return bool(isinstance(self.polarization_array.item(0), str))
 
     @classmethod
-    def new(cls, *, mode="metric", provenance="", waterfall=False, **kwargs):
+    def new(
+        cls,
+        *,
+        mode="metric",
+        provenance="",
+        flag_array=None,
+        metric_array=None,
+        waterfall=False,
+        **kwargs,
+    ):
         """Initialize a new UVFlag object from scratch."""
+        # Start with empty UVData object
         uvd = UVData.new(empty=False, **kwargs)
 
-        return cls(uvd, mode=mode, provenance=provenance, waterfall=waterfall)
+        # Turn into UVFlag object
+        uvf = cls(uvd, mode=mode, provenance=provenance, waterfall=waterfall)
+
+        # Add flags and/or metric TODO
+
+        return uvf
 
     def _check_pol_state(self):
         if self.pol_collapsed:
@@ -718,6 +733,106 @@ class UVFlag(UVBase):
             self.flag_array = array
         else:
             self.metric_array = array
+
+    def _add_mode_array(self, provenance, array):
+        """
+        Add columns to the flag_array or metric_array, depending on the mode.
+
+        Shared by add_flags and add_metrics. A single object becomes a multi
+        object, with its existing array kept as the first column. If the existing
+        array has no provenance, that column is named "unknown". Passing a
+        provenance that already exists overwrites those values, with a warning.
+
+        Parameters
+        ----------
+        provenance : str or array-like of str
+            Name(s) of the array(s) being added.
+        array : array-like or recarray
+            The values to add. For a single provenance, an array with the same
+            shape as the existing array. For several, either an array with an extra
+            leading axis of length len(provenance), or a recarray whose column
+            names are the provenance entries.
+        """
+        if self.mode == "flag":
+            current, dtype, label = self.flag_array, np.bool_, "flags"
+        else:
+            current, dtype, label = self.metric_array, np.float64, "metrics"
+
+        if isinstance(provenance, str):
+            new_names = [provenance]
+        else:
+            new_names = list(provenance)
+
+        # one plain array per new provenance entry
+        if isinstance(array, np.ndarray) and array.dtype.names is not None:
+            if set(array.dtype.names) != set(new_names):
+                raise ValueError(
+                    f"The column names of the {label} must match provenance."
+                )
+            new_arrays = [np.asarray(array[name], dtype=dtype) for name in new_names]
+        else:
+            array = np.asarray(array, dtype=dtype)
+            if isinstance(provenance, str):
+                array = array[np.newaxis]
+            if array.shape[0] != len(new_names):
+                raise ValueError(
+                    f"Length of provenance must match the first axis of the {label}."
+                )
+            new_arrays = list(array)
+
+        # existing values, one plain array per existing provenance entry
+        if self.multi:
+            old_names = list(self.provenance)
+            old_arrays = [current[name] for name in old_names]
+        else:
+            old_name = self.provenance
+            if not old_name:
+                old_name = "unknown"
+                warnings.warn(
+                    f"The existing {label} have no provenance, so they are named "
+                    '"unknown".'
+                )
+            old_names = [old_name]
+            old_arrays = [current]
+
+        if len(set(new_names)) != len(new_names):
+            raise ValueError("The provenance entries being added must be unique.")
+
+        shape = old_arrays[0].shape
+        for new_array in new_arrays:
+            if new_array.shape != shape:
+                raise ValueError(
+                    f"New {label} have shape {new_array.shape}. Expected shape {shape}."
+                )
+
+        # existing names keep their column position when overwritten
+        values = dict(zip(old_names, old_arrays, strict=True))
+        overwritten = [name for name in new_names if name in values]
+        if overwritten:
+            warnings.warn(
+                f"Overwriting existing {label} for provenance: "
+                + ", ".join(overwritten)
+            )
+        values.update(zip(new_names, new_arrays, strict=True))
+        names = list(values)
+
+        columns = [(name, dtype) for name in names]
+        combined = np.zeros(shape, dtype=columns).view(np.recarray)
+        for name in names:
+            combined[name] = values[name]
+
+        self.provenance = names
+        self._set_provenance()
+        if self.mode == "flag":
+            self.flag_array = combined
+        else:
+            self.metric_array = combined
+
+        added = [name for name in new_names if name not in overwritten]
+        if added:
+            self.history += f"Added {label}: " + ", ".join(added) + ". "
+        if overwritten:
+            self.history += f"Overwrote {label}: " + ", ".join(overwritten) + ". "
 
     def _set_type_antenna(self):
         """Set the type and required properties consistent with an antenna object."""
@@ -2001,6 +2116,98 @@ class UVFlag(UVBase):
         ):
             self.history += self.pyuvdata_version_str
         self.clear_unused_attributes()
+
+        if run_check:
+            self.check(
+                check_extra=check_extra, run_check_acceptability=run_check_acceptability
+            )
+
+    def add_flags(
+        self,
+        provenance,
+        flag_array,
+        *,
+        run_check=True,
+        check_extra=True,
+        run_check_acceptability=True,
+    ):
+        """
+        Add one or more flag arrays to a flag mode object.
+
+        A single object becomes a multi object, with its existing flags kept as
+        the first column. If the existing flags have no provenance, that column
+        is named "unknown".
+
+        Parameters
+        ----------
+        provenance : str or array-like of str
+            Name(s) of the flag array(s) being added.
+        flag_array : array-like of bool or recarray
+            The flags to add. For a single provenance, an array with the same shape
+            as the existing flags. For several, either an array with an extra
+            leading axis of length len(provenance), or a recarray whose column
+            names are the provenance entries.
+        run_check : bool
+            Option to check for the existence and proper shapes of parameters
+            after adding the flags.
+        check_extra : bool
+            Option to check optional parameters as well as required ones.
+        run_check_acceptability : bool
+            Option to check acceptable range of the values of parameters after
+            adding the flags.
+
+        """
+        if self.mode != "flag":
+            raise ValueError("add_flags can only be used on flag mode UVFlag objects.")
+
+        self._add_mode_array(provenance, flag_array)
+
+        if run_check:
+            self.check(
+                check_extra=check_extra, run_check_acceptability=run_check_acceptability
+            )
+
+    def add_metrics(
+        self,
+        provenance,
+        metric_array,
+        *,
+        run_check=True,
+        check_extra=True,
+        run_check_acceptability=True,
+    ):
+        """
+        Add one or more metric arrays to a metric mode object.
+
+        A single object becomes a multi object, with its existing metrics kept as
+        the first column. If the existing metrics have no provenance, that column
+        is named "unknown". The new metrics share the existing weights_array.
+
+        Parameters
+        ----------
+        provenance : str or array-like of str
+            Name(s) of the metric array(s) being added.
+        metric_array : array-like of float or recarray
+            The metrics to add. For a single provenance, an array with the same
+            shape as the existing metrics. For several, either an array with an
+            extra leading axis of length len(provenance), or a recarray whose
+            column names are the provenance entries.
+        run_check : bool
+            Option to check for the existence and proper shapes of parameters
+            after adding the metrics.
+        check_extra : bool
+            Option to check optional parameters as well as required ones.
+        run_check_acceptability : bool
+            Option to check acceptable range of the values of parameters after
+            adding the metrics.
+
+        """
+        if self.mode != "metric":
+            raise ValueError(
+                "add_metrics can only be used on metric mode UVFlag objects."
+            )
+
+        self._add_mode_array(provenance, metric_array)
 
         if run_check:
             self.check(
