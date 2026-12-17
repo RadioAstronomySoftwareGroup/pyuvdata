@@ -574,7 +574,6 @@ class UVFlag(UVBase):
             self.from_uvdata(
                 indata,
                 mode=mode,
-                provenance=provenance,
                 copy_flags=copy_flags,
                 waterfall=waterfall,
                 history=history,
@@ -588,7 +587,6 @@ class UVFlag(UVBase):
             self.from_uvcal(
                 indata,
                 mode=mode,
-                provenance=provenance,
                 copy_flags=copy_flags,
                 waterfall=waterfall,
                 history=history,
@@ -645,22 +643,117 @@ class UVFlag(UVBase):
     def new(
         cls,
         *,
-        mode="metric",
+        mode=None,
         provenance="",
         flag_array=None,
         metric_array=None,
         waterfall=False,
         **kwargs,
     ):
-        """Initialize a new UVFlag object from scratch."""
-        # Start with empty UVData object
+        """
+        Create a new UVFlag object from scratch.
+
+        The metadata (times, frequencies, polarizations, baselines and telescope)
+        are set up through :meth:`pyuvdata.UVData.new`, so ``kwargs`` takes the
+        same metadata keywords as that method (for example ``freq_array``,
+        ``polarization_array``, ``times``, ``antpairs`` and ``telescope``).
+
+        Parameters
+        ----------
+        mode : {"metric", "flag"}, optional
+            The mode of the new object. Defaults to "flag" if flag_array is given
+            and to "metric" otherwise.
+        provenance : str or array-like of str, optional
+            Name(s) of the flag or metric array(s). Required if flag_array or
+            metric_array is given. Passing an array-like of str creates a multi
+            object, with one column per entry.
+        flag_array : array-like of bool or recarray, optional
+            Initial flags, only for flag mode. For a single provenance, an array
+            with the shape of the object's flags. For several, either an array
+            with an extra leading axis of length len(provenance), or a recarray
+            whose column names are the provenance entries. Defaults to all False.
+        metric_array : array-like of float or recarray, optional
+            Initial metrics, only for metric mode, in the same forms as
+            flag_array. Defaults to all zeros.
+        waterfall : bool, optional
+            Whether to create a waterfall type object, with axes time, frequency,
+            polarization. Otherwise a baseline type object is created.
+        **kwargs
+            Metadata keywords passed to :meth:`pyuvdata.UVData.new`.
+
+        Returns
+        -------
+        UVFlag
+            The new UVFlag object.
+
+        Raises
+        ------
+        ValueError
+            If both flag_array and metric_array are given, if the array does not
+            match the mode, or if the array has the wrong shape.
+
+        """
+        if flag_array is not None and metric_array is not None:
+            raise ValueError("Only one of flag_array and metric_array can be given.")
+
+        if mode is None:
+            mode = "flag" if flag_array is not None else "metric"
+        mode = mode.lower()
+        if mode == "flag" and metric_array is not None:
+            raise ValueError("metric_array cannot be given for a flag mode object.")
+        if mode == "metric" and flag_array is not None:
+            raise ValueError("flag_array cannot be given for a metric mode object.")
+
+        values = flag_array if flag_array is not None else metric_array
+        if values is not None and (provenance is None or len(provenance) == 0):
+            raise ValueError(
+                "A provenance must be given with flag_array or metric_array. For "
+                "several arrays stacked along the first axis, give one name per array."
+            )
+
+        # a metadata-only UVData object sets up all the UVFlag metadata
         uvd = UVData.new(empty=False, **kwargs)
+        with warnings.catch_warnings():
+            # new() sets the provenance itself just below
+            warnings.filterwarnings("ignore", message=".*object has no provenance")
+            uvf = cls(uvd, mode=mode, waterfall=waterfall)
 
-        # Turn into UVFlag object
-        uvf = cls(uvd, mode=mode, provenance=provenance, waterfall=waterfall)
+        shape = uvf.flag_array.shape if mode == "flag" else uvf.metric_array.shape
+        uvf.provenance = provenance
+        uvf._set_provenance()
 
-        # Add flags and/or metric TODO
+        if values is None:
+            if provenance is not None and len(provenance) > 0:
+                if mode == "flag":
+                    fill = "all flags are set to False"
+                else:
+                    fill = "all metrics are set to zero"
+                warnings.warn(
+                    f"A provenance was given without a {mode}_array, so {fill}."
+                )
+            uvf._init_mode_array(shape)
+        else:
+            names, arrays = uvf._split_by_provenance(provenance, values)
+            for array in arrays:
+                if array.shape != shape:
+                    raise ValueError(
+                        f"The {mode} array has shape {array.shape}, but the "
+                        f"expected shape is {shape}."
+                    )
+            if uvf.multi:
+                columns = [(name, arrays[0].dtype) for name in names]
+                array = np.zeros(shape, dtype=columns).view(np.recarray)
+                for name, column_values in zip(names, arrays, strict=True):
+                    array[name] = column_values
+            else:
+                array = arrays[0]
 
+            if mode == "flag":
+                uvf.flag_array = array
+            else:
+                uvf.metric_array = array
+
+        uvf.check()
         return uvf
 
     def _check_pol_state(self):
@@ -712,6 +805,39 @@ class UVFlag(UVBase):
             self._metric_array.expected_type = [float_type] * num_arrs
             self._flag_array.expected_type = [bool_type] * num_arrs
 
+    def _split_by_provenance(self, provenance, array):
+        """Split flag or metric values into one plain array per provenance entry."""
+        if self.mode == "flag":
+            dtype, label = np.bool_, "flags"
+        else:
+            dtype, label = np.float64, "metrics"
+
+        if isinstance(provenance, str):
+            names = [provenance]
+        else:
+            names = list(provenance)
+
+        if "" in names and len(names) > 1:
+            raise ValueError("Provenance entries cannot be empty strings.")
+
+        if isinstance(array, np.ndarray) and array.dtype.names is not None:
+            if set(array.dtype.names) != set(names):
+                raise ValueError(
+                    f"The column names of the {label} must match provenance."
+                )
+            arrays = [np.asarray(array[name], dtype=dtype) for name in names]
+        else:
+            array = np.asarray(array, dtype=dtype)
+            if isinstance(provenance, str):
+                array = array[np.newaxis]
+            if array.shape[0] != len(names):
+                raise ValueError(
+                    f"Length of provenance must match the first axis of the {label}."
+                )
+            arrays = list(array)
+
+        return names, arrays
+
     def _init_mode_array(self, shape):
         """Initialize a zeroed flag_array or metric_array of the given shape.
 
@@ -734,50 +860,13 @@ class UVFlag(UVBase):
             self.metric_array = array
 
     def _add_mode_array(self, provenance, array):
-        """
-        Add columns to the flag_array or metric_array, depending on the mode.
-
-        Shared by add_flags and add_metrics. A single object becomes a multi
-        object, with its existing array kept as the first column. If the existing
-        array has no provenance, that column is named "unknown". Passing a
-        provenance that already exists overwrites those values, with a warning.
-
-        Parameters
-        ----------
-        provenance : str or array-like of str
-            Name(s) of the array(s) being added.
-        array : array-like or recarray
-            The values to add. For a single provenance, an array with the same
-            shape as the existing array. For several, either an array with an extra
-            leading axis of length len(provenance), or a recarray whose column
-            names are the provenance entries.
-        """
+        """Add columns to the flag_array or metric_array, depending on the mode."""
         if self.mode == "flag":
             current, dtype, label = self.flag_array, np.bool_, "flags"
         else:
             current, dtype, label = self.metric_array, np.float64, "metrics"
 
-        if isinstance(provenance, str):
-            new_names = [provenance]
-        else:
-            new_names = list(provenance)
-
-        # one plain array per new provenance entry
-        if isinstance(array, np.ndarray) and array.dtype.names is not None:
-            if set(array.dtype.names) != set(new_names):
-                raise ValueError(
-                    f"The column names of the {label} must match provenance."
-                )
-            new_arrays = [np.asarray(array[name], dtype=dtype) for name in new_names]
-        else:
-            array = np.asarray(array, dtype=dtype)
-            if isinstance(provenance, str):
-                array = array[np.newaxis]
-            if array.shape[0] != len(new_names):
-                raise ValueError(
-                    f"Length of provenance must match the first axis of the {label}."
-                )
-            new_arrays = list(array)
+        new_names, new_arrays = self._split_by_provenance(provenance, array)
 
         # existing values, one plain array per existing provenance entry
         if self.multi:
@@ -834,20 +923,7 @@ class UVFlag(UVBase):
             self.history += f"Overwrote {label}: " + ", ".join(overwritten) + ". "
 
     def _remove_mode_array(self, provenance=None):
-        """
-        Remove columns from the flag_array or metric_array, depending on the mode.
-
-        Shared by remove_flags and remove_metrics. If one column is left, the
-        object becomes a single object again. If none are left, the array is reset
-        to zeros and the provenance to an empty string, as on a new object.
-
-        Parameters
-        ----------
-        provenance : str or array-like of str, optional
-            Name(s) of the array(s) to remove. If None, all of them are removed,
-            with a warning.
-
-        """
+        """Remove columns from the flag_array or metric_array, depending on the mode."""
         if self.mode == "flag":
             current, dtype, label = self.flag_array, np.bool_, "flags"
         else:
