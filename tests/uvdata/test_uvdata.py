@@ -1140,17 +1140,7 @@ def test_phasing(uv_phase_comp, unphase_first, use_ant_pos):
         warning_str = ""
         exp_warning = None
     else:
-        warning_str = [
-            (
-                "The entry name UVCeti is not unique inside the phase center catalog, "
-                "adding anyways"
-            ),
-            (
-                "The provided name UVCeti is already used but has different parameters."
-                " Adding another entry with the same name but a different ID and"
-                " parameters."
-            ),
-        ]
+        warning_str = "The entry name UVCeti is not unique inside the phase center"
         exp_warning = UserWarning
 
     if use_ant_pos:
@@ -10695,6 +10685,21 @@ def test_split_phase_center(hera_uvh5):
     assert temp_cat[cat_id1[0]] == temp_cat[cat_id2[0]]
 
 
+def test_split_phase_center_same_name(hera_uvh5):
+    # Without new_name, the split keeps the name but still gets its own entry.
+    hera_uvh5.phase(lon=0.5, lat=-0.5, cat_name="src")
+    (cat_id1,) = hera_uvh5.phase_center_catalog
+    select_mask = np.isin(hera_uvh5.time_array, np.unique(hera_uvh5.time_array)[::2])
+
+    hera_uvh5.split_phase_center("src", select_mask=select_mask)
+    cat_id2 = hera_uvh5.phase_center_id_array[select_mask][0]
+    assert cat_id2 != cat_id1
+    assert np.all(hera_uvh5.phase_center_id_array[select_mask] == cat_id2)
+    assert np.all(hera_uvh5.phase_center_id_array[~select_mask] == cat_id1)
+    catalog = hera_uvh5.phase_center_catalog
+    assert catalog[cat_id1] == catalog[cat_id2]
+
+
 def test_split_phase_center_downselect(hera_uvh5):
     # Phase the HERA file so that we can play around with it a bit
     hera_uvh5.phase(
@@ -12491,20 +12496,20 @@ def test_update_antenna_positions_no_op(sma_mir, sma_mir_main):
     assert sma_mir == sma_mir_main
 
 
-@pytest.mark.parametrize("flip_antpos", [False, True])
+@pytest.mark.parametrize("change", ["shift", "flip", "move_one"])
 @pytest.mark.parametrize("delta_antpos", [False, True])
-def test_update_antenna_positions(sma_mir, delta_antpos, flip_antpos):
+def test_update_antenna_positions(sma_mir, delta_antpos, change):
     # Call this now to mitigate minor metadata recording errors.
     sma_mir.set_uvws_from_antenna_positions()
 
     sma_copy = sma_mir.copy()
 
-    if flip_antpos:
+    if change == "flip":
         # Flip the coords and antpos to see if we get back to where we are supposed to
         # be in the uvws (though we'll ignore the data in this case).
         sma_mir.uvw_array *= -1
         sma_mir.telescope.antenna_positions *= -1
-    else:
+    elif change == "shift":
         # Introduce a small delta to all ants so that the positions are different
         sma_mir.telescope.antenna_positions += 1
 
@@ -12515,12 +12520,19 @@ def test_update_antenna_positions(sma_mir, delta_antpos, flip_antpos):
             strict=True,
         )
     )
+    if change == "move_one":
+        # Moving one antenna changes the baselines, so the phases of the data follow:
+        # check that both ways of updating get the same answer.
+        new_positions[1] = new_positions[1] + np.array([5e-3, -3e-3, 2e-3])
+        sma_copy.update_antenna_positions(
+            new_positions=new_positions, delta_antpos=not delta_antpos
+        )
 
     sma_mir.update_antenna_positions(
         new_positions=new_positions, delta_antpos=delta_antpos
     )
 
-    if flip_antpos:
+    if change == "flip":
         sma_mir.data_array = sma_copy.data_array
 
     assert sma_mir == sma_copy
