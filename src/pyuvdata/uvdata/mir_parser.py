@@ -3093,6 +3093,7 @@ class MirParser:
                 pad_nvals=0,  # Autos have no padding, at least not currently.
                 scale_data=False,  # Auto data has no common scaling
                 hdr_fmt=OLD_AUTO_HEADER if old_auto_format else NEW_AUTO_HEADER,
+                use_mask=False,  # Indexed by position among _all_ records
             )
 
             file_dict["auto"] = {

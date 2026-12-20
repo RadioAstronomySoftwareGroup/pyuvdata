@@ -11,6 +11,7 @@ data.
 
 import copy
 import os
+import shutil
 from functools import partial
 
 import h5py
@@ -3134,6 +3135,23 @@ def test_fix_acdata(mir_data):
     assert np.array_equal(mir_data.ac_data["fsky"][16:], mir_data.ac_data["fsky"][:16])
     assert np.all(mir_data.ac_data["fDDS"][:16] == 1)
     assert np.all(mir_data.ac_data["fDDS"][16:] == 2)
+
+
+def test_auto_data_stray_record(mir_data, tmp_path):
+    """Test that an auto record w/o any baselines doesn't shift the ones after it."""
+    filepath = os.path.join(tmp_path, "stray_auto.mir")
+    shutil.copytree(mir_data.filepath, filepath)
+    auto_file = os.path.join(filepath, "autoCorrelations")
+    raw = np.fromfile(auto_file, dtype=np.uint8)
+    stray = raw[: raw.size // 2].copy()
+    stray[: np.dtype(OLD_AUTO_HEADER).itemsize].view(OLD_AUTO_HEADER)["inhid"] = 99
+    np.concatenate((stray, raw)).tofile(auto_file)
+
+    stray_data = MirParser(filepath, has_auto=True)
+    assert np.array_equal(stray_data.ac_data["achid"], np.arange(9, 25))
+    auto_data = _read_all(stray_data, "auto")
+    for key, item in _read_all(mir_data, "auto").items():
+        assert np.array_equal(auto_data[key + 8]["data"], item["data"])
 
 
 @pytest.mark.parametrize(
