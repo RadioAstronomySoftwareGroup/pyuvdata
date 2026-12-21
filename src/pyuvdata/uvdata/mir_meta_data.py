@@ -3792,10 +3792,11 @@ class MirAcData(MirMetaData):
         # This bit of code is to warn of an unfortunately common problem with metadata
         # of MIR autos not being correctly recorded.
         if (file_size % get_rec_size(nchunks)) != 0:
-            if (file_size % get_rec_size(nchunks << 1)) == 0:
-                # Capture the most common long-standing bug, which halved nchunks
-                nchunks = nchunks << 1
-            else:
+            for alt_nchunks in (nchunks << 1, 8):
+                if (file_size % get_rec_size(alt_nchunks)) == 0:
+                    # Capture the most common long-standing bug, which halved nchunks
+                    nchunks = alt_nchunks
+            if (file_size % get_rec_size(nchunks)) != 0:
                 # Otherwise, go with the standard nchunks and raise a warning
                 warnings.warn(
                     "Auto-correlation records appear to be an incorrect size, be aware "
