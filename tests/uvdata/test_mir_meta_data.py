@@ -1319,14 +1319,25 @@ def test_mir_codes_generate_new_header_keys(mir_codes_data, code_row, update_dic
     assert update_dict == mir_codes_copy._generate_new_header_keys(mir_codes_data)
 
 
-@pytest.mark.parametrize("nchunks", [None, 1])
-def test_mir_acdata_read_warn(mir_ac_data: MirAcData, nchunks):
+@pytest.mark.parametrize("nchunks", [None, 1, 3])
+def test_mir_acdata_read_nchunks(mir_ac_data: MirAcData, nchunks):
+    # Header says 4 (halved), records are 8 chunks long: all of these come out as 8
+    mir_ac_copy = mir_ac_data.copy()
     mir_ac_data._nchunks = nchunks
+    mir_ac_data.read(fetch_data("sma_mir"))
+    assert mir_ac_data == mir_ac_copy
+
+
+def test_mir_acdata_read_warn(mir_ac_data: MirAcData, tmp_path):
+    with open(os.path.join(fetch_data("sma_mir"), "autoCorrelations"), "rb") as file:
+        packdata = file.read()
+    with open(os.path.join(tmp_path, "autoCorrelations"), "wb") as file:
+        file.write(packdata[:-4])
+    mir_ac_data._nchunks = None
     with check_warnings(
-        None if nchunks is None else UserWarning,
-        "" if nchunks is None else "Auto-correlation records appear to be an incorrect",
+        UserWarning, "Auto-correlation records appear to be an incorrect"
     ):
-        mir_ac_data.read(fetch_data("sma_mir"))
+        mir_ac_data.read(tmp_path)
 
 
 def test_mir_acdata_new_write(mir_ac_data, tmp_path):
