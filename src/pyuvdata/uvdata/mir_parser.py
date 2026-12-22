@@ -5514,7 +5514,20 @@ class MirParser:
             0 if ("filever" in self.codes_data.get_code_names()) else (0.5**0.5)
         )
 
-        if all(self.sp_data.get_value("corrchunk", where=("correlator", "eq", 1)) == 0):
+        if not np.any(self.sp_data["correlator"] == 1):
+            # Files from when SWARM ran alongside the ASIC correlator (to 2016-09) mark
+            # neither, and list SWARM's chunks after the 48 from ASIC (as s49 and up,
+            # with corrchunk 0). Number them from 1, as in SWARM-only files.
+            swarm = ("iband", "gt", 48)
+            new_chunks = self.sp_data.get_value("iband", where=swarm) - 48
+            self.sp_data.set_value("correlator", 1, where=swarm)
+            self.sp_data.set_value("corrchunk", new_chunks, where=swarm)
+            if self._has_auto:
+                # Autos are only recorded for SWARM, whose bands they need to match.
+                self.ac_data["iband"] = self.ac_data["corrchunk"] + 48
+        elif all(
+            self.sp_data.get_value("corrchunk", where=("correlator", "eq", 1)) == 0
+        ):
             # For some SWARM-era data, corrchunk not filled in, which some pieces of
             # the processing depend upon. Fix that using the iband values.
             new_chunks = self.sp_data.get_value("iband", where=("correlator", "eq", 1))
