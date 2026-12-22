@@ -3604,10 +3604,13 @@ class MirCodesData(MirMetaData):
         other_vnames = other.get_code_names()
 
         # These are codes that are (annoyingly) tied together, where one index value
-        # is used to reference multiple code types.
+        # is used to reference multiple code types. Data from before ~2020 lack them.
         skip_codes = {
-            "stype": (self["stype"], other["stype"]),
-            "svtype": (self["svtype"], other["svtype"]),
+            vname: (
+                self[vname] if vname in this_vnames else {},
+                other[vname] if vname in other_vnames else {},
+            )
+            for vname in ["stype", "svtype"]
         }
 
         # If the two lists form the "skipped" codes are the same, then we can save
@@ -3664,7 +3667,7 @@ class MirCodesData(MirMetaData):
                         # index being applied across multiple codes.
                         if vname == "source":
                             for dict1, dict2 in skip_codes.values():
-                                if dict1[value] != dict2[other_value]:
+                                if dict1.get(value) != dict2.get(other_value):
                                     raise KeyError()
 
                         if value != other_value:

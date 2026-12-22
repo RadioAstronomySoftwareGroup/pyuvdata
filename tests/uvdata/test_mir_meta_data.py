@@ -1278,11 +1278,49 @@ def test_mir_codes_generate_new_header_keys_errs_and_warns(mir_codes_data):
 
 
 @pytest.mark.parametrize(
-    "code_row,update_dict",
+    "code_row,drop_types,update_dict",
     [
-        [("source", 1, "3c84", 0), {}],
+        [("source", 1, "3c84", 0), "", {}],
+        [("source", 1, "3c84", 0), "both", {}],
+        [
+            ("source", 2, "3c84", 0),
+            "both",
+            {
+                "isource": {2: 1},
+                ("v_name", "icode"): {
+                    ("source", 2): ("source", 1),
+                    ("stype", 2): ("stype", 1),
+                    ("svtype", 2): ("svtype", 1),
+                },
+            },
+        ],
+        [
+            ("source", 1, "3c84", 0),
+            "this",
+            {
+                "isource": {1: 2},
+                ("v_name", "icode"): {
+                    ("source", 1): ("source", 2),
+                    ("stype", 1): ("stype", 2),
+                    ("svtype", 1): ("svtype", 2),
+                },
+            },
+        ],
+        [
+            ("source", 1, "3c84", 0),
+            "other",
+            {
+                "isource": {1: 2},
+                ("v_name", "icode"): {
+                    ("source", 1): ("source", 2),
+                    ("stype", 1): ("stype", 2),
+                    ("svtype", 1): ("svtype", 2),
+                },
+            },
+        ],
         [
             ("source", 1, "3c279", 0),
+            "",
             {
                 "isource": {1: 2},
                 ("v_name", "icode"): {
@@ -1294,6 +1332,7 @@ def test_mir_codes_generate_new_header_keys_errs_and_warns(mir_codes_data):
         ],
         [
             ("stype", 1, "ephem", 0),
+            "",
             {
                 "isource": {1: 2},
                 ("v_name", "icode"): {
@@ -1305,17 +1344,23 @@ def test_mir_codes_generate_new_header_keys_errs_and_warns(mir_codes_data):
         ],
         [
             ("project", 2, "retune", 0),
+            "",
             {"iproject": {2: 1}, ("v_name", "icode"): {("project", 2): ("project", 1)}},
         ],
-        [("project", 2, "do_a_thing", 0), {}],
+        [("project", 2, "do_a_thing", 0), "", {}],
     ],
 )
-def test_mir_codes_generate_new_header_keys(mir_codes_data, code_row, update_dict):
+def test_mir_codes_generate_new_header_keys(
+    mir_codes_data, code_row, drop_types, update_dict
+):
     mir_codes_copy = mir_codes_data.copy()
     mir_codes_copy._data[mir_codes_data.where("v_name", "eq", code_row[0])] = code_row
-    print(mir_codes_data._data[mir_codes_data.where("v_name", "eq", code_row[0])])
-    print(mir_codes_copy._data[mir_codes_data.where("v_name", "eq", code_row[0])])
-    print(mir_codes_copy._generate_new_header_keys(mir_codes_data))
+    # Older data sets have no stype/svtype codes
+    keep = ~np.isin(mir_codes_data._data["v_name"], ["stype", "svtype"])
+    if drop_types in ["this", "both"]:
+        mir_codes_copy = MirCodesData(mir_codes_copy._data[keep])
+    if drop_types in ["other", "both"]:
+        mir_codes_data = MirCodesData(mir_codes_data._data[keep])
     assert update_dict == mir_codes_copy._generate_new_header_keys(mir_codes_data)
 
 
