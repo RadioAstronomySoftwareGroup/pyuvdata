@@ -3784,6 +3784,18 @@ class MirAcData(MirMetaData):
         nchunks = self._nchunks
         if nchunks is None:
             nchunks = np.fromfile(filepath, dtype=hdr_dtype, count=1)["nchunks"][0]
+            # Until 2016-06, records held a single receiver, with one spectrum per chunk
+            # (or 4, where those past nchunks are blank). See if the next two headers
+            # are where that would put them.
+            for nspec in (nchunks, 4):
+                size = hdr_dtype.itemsize + OLD_AUTO_DTYPE.itemsize * nspec * nchan
+                hdrs = [
+                    np.fromfile(filepath, hdr_dtype, 1, offset=size * idx)
+                    for idx in (1, 2)
+                ]
+                if np.array_equal(np.concatenate(hdrs)["nchunks"], [nchunks] * 2):
+                    nrx, nchunks = 1, nspec
+                    break
         nchunks = int(nchunks)
 
         # Size of the full record (packed data + header) for a given number of chunks

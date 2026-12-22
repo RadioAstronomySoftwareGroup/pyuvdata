@@ -20,6 +20,7 @@ from pyuvdata.testing import check_warnings
 from pyuvdata.uvdata.mir_meta_data import (
     NEW_VIS_DTYPE,
     NEW_VIS_PAD,
+    OLD_AUTO_HEADER,
     MirAcData,
     MirAntposData,
     MirBlData,
@@ -1370,6 +1371,53 @@ def test_mir_acdata_read_nchunks(mir_ac_data: MirAcData, nchunks):
     mir_ac_copy = mir_ac_data.copy()
     mir_ac_data._nchunks = nchunks
     mir_ac_data.read(fetch_data("sma_mir"))
+    assert mir_ac_data == mir_ac_copy
+
+
+@pytest.mark.parametrize("nchunks,nspec", [(2, 2), (4, 4), (2, 4)])
+def test_mir_acdata_read_single_rx(mir_ac_data, tmp_path, nchunks, nspec):
+    # Cut the records down to the one receiver that older files have, in 3 integrations
+    # of 2 antennas, w/ the end of the last one missing.
+    with open(os.path.join(fetch_data("sma_mir"), "autoCorrelations"), "rb") as file:
+        packdata = file.read(20 + (4 * 16384 * nspec))
+    with open(os.path.join(tmp_path, "autoCorrelations"), "wb") as file:
+        for idx in range(6):
+            hdr = np.frombuffer(packdata[:20], dtype=OLD_AUTO_HEADER).copy()
+            hdr["antenna"], hdr["nchunks"], hdr["inhid"] = (
+                idx % 2 + 1,
+                nchunks,
+                idx // 2,
+            )
+            file.write(hdr.tobytes() + packdata[20 : (-4 if idx == 5 else None)])
+
+    mir_ac_data._nchunks = None
+    with check_warnings(UserWarning, "Auto-correlation records appear to be an incor"):
+        mir_ac_data.read(tmp_path)
+
+    assert np.all(mir_ac_data["antrx"] == 0)
+    assert np.array_equal(mir_ac_data["corrchunk"], np.tile(np.arange(nspec) + 1, 5))
+    assert np.array_equal(
+        mir_ac_data["antenna"], np.repeat(np.array([1, 2, 1, 2, 1]), nspec)
+    )
+    assert np.array_equal(mir_ac_data["inhid"], np.repeat([0, 0, 1, 1, 2], nspec))
+    rec_size = len(packdata)
+    assert [
+        val["record_start"] for val in mir_ac_data._old_format_int_dict.values()
+    ] == [0, 2 * rec_size, 4 * rec_size]
+
+
+def test_mir_acdata_read_junk_spectra(mir_ac_data, tmp_path):
+    # Unused spectra can hold anything, including something that looks like a header
+    with open(os.path.join(fetch_data("sma_mir"), "autoCorrelations"), "rb") as file:
+        packdata = bytearray(file.read())
+    half = 20 + (4 * 16384 * 4)
+    packdata[half : half + 20] = packdata[:20]
+    with open(os.path.join(tmp_path, "autoCorrelations"), "wb") as file:
+        file.write(packdata)
+
+    mir_ac_copy = mir_ac_data.copy()
+    mir_ac_data._nchunks = None
+    mir_ac_data.read(tmp_path)
     assert mir_ac_data == mir_ac_copy
 
 
