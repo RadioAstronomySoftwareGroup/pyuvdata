@@ -2777,7 +2777,16 @@ class MirParser:
         in other metadata attributes. This is needed because presently, the online
         system records no such information.
         """
-        # First up, we want to down-select any extra records belonging to correlator
+        # Autos have no record of their band, so take that of the crosses w/ the same
+        # chunk number (they differ where SWARM's are listed after the bands of ASIC).
+        is_swarm = self.sp_data._data["correlator"] == 1
+        for chunk, band in np.unique(
+            [self.sp_data._data[item][is_swarm] for item in ("corrchunk", "iband")],
+            axis=1,
+        ).T:
+            self.ac_data._data["iband"][self.ac_data._data["corrchunk"] == chunk] = band
+
+        # Next, we want to down-select any extra records belonging to correlator
         # chunks that are completely blank.
         unique_bands = np.unique(self.sp_data._data["iband"])
         sel_mask = np.isin(self.ac_data._data["iband"], unique_bands)
@@ -5513,28 +5522,6 @@ class MirParser:
         self.sp_data["vis_fac"] = (
             0 if ("filever" in self.codes_data.get_code_names()) else (0.5**0.5)
         )
-
-        if not np.any(self.sp_data["correlator"] == 1):
-            # Files from when SWARM ran alongside the ASIC correlator (to 2016-09) mark
-            # neither, and list SWARM's chunks after the 48 from ASIC (as s49 and up,
-            # with corrchunk 0). Number them from 1, as in SWARM-only files.
-            swarm = ("iband", "gt", 48)
-            new_chunks = self.sp_data.get_value("iband", where=swarm) - 48
-            self.sp_data.set_value("correlator", 1, where=swarm)
-            self.sp_data.set_value("corrchunk", new_chunks, where=swarm)
-            if self._has_auto:
-                # Autos are only recorded for SWARM, whose bands they need to match.
-                self.ac_data["iband"] = self.ac_data["corrchunk"] + 48
-        elif all(
-            self.sp_data.get_value("corrchunk", where=("correlator", "eq", 1)) == 0
-        ):
-            # For some SWARM-era data, corrchunk not filled in, which some pieces of
-            # the processing depend upon. Fix that using the iband values.
-            new_chunks = self.sp_data.get_value("iband", where=("correlator", "eq", 1))
-            new_chunks -= np.min(new_chunks)
-            self.sp_data.set_value(
-                "corrchunk", new_chunks, where=("correlator", "eq", 1)
-            )
 
         # Clear the stored values so that reset doesn't use outdated cached data.
         self.in_data._stored_values = {}

@@ -3137,6 +3137,22 @@ def test_fix_acdata(mir_data):
     assert np.all(mir_data.ac_data["fDDS"][16:] == 2)
 
 
+def test_fix_acdata_hybrid(mir_data):
+    # Autos are only recorded for SWARM, whose chunks 1 and 2 are listed as s49 and s50
+    # in ASIC + SWARM files. Have s3 and s4 stand in for ASIC chunks (as s1 and s2).
+    fsky = mir_data.ac_data["fsky"][mir_data.ac_data["corrchunk"] < 3]
+    band = mir_data.sp_data["iband"]
+    mir_data.sp_data["iband"] = np.array([0, 49, 50, 1, 2])[band]
+    mir_data.sp_data["corrchunk"] = np.array([0, 1, 2, 1, 1])[band]
+    mir_data.sp_data["correlator"] = band < 3
+    mir_data.ac_data["fsky"] = 0
+
+    mir_data._fix_acdata()
+    assert np.all(mir_data.ac_data["corrchunk"] < 3)
+    assert np.all(mir_data.ac_data["iband"] == mir_data.ac_data["corrchunk"] + 48)
+    assert np.array_equal(mir_data.ac_data["fsky"], fsky)
+
+
 def test_auto_data_stray_record(mir_data, tmp_path):
     """Test that an auto record w/o any baselines doesn't shift the ones after it."""
     filepath = os.path.join(tmp_path, "stray_auto.mir")
@@ -3219,14 +3235,9 @@ def test_mir_fix_v3_noop(mir_data, from_file):
 
 
 @pytest.mark.parametrize(
-    "muck_antrx,muck_corrchunk,zero_bl,filever,hybrid",
-    [
-        [False, False, False, "2", False],
-        [True, True, True, "1", False],
-        [False, True, False, "1", True],
-    ],
+    "muck_antrx,zero_bl,filever", [[False, False, "2"], [True, True, "1"]]
 )
-def test_mir_fix_v3(muck_antrx, muck_corrchunk, zero_bl, filever, hybrid):
+def test_mir_fix_v3(muck_antrx, zero_bl, filever):
     with check_warnings(UserWarning, match=V4_COMPLIANCE_WARNINGS):
         mir_data = MirParser()._load_test_data(has_auto=True)
     mir_copy = mir_data.copy()
@@ -3240,16 +3251,6 @@ def test_mir_fix_v3(muck_antrx, muck_corrchunk, zero_bl, filever, hybrid):
     mir_copy.sp_data["vis_fac"] = 1e30
     if muck_antrx:
         mir_copy.bl_data["ant1rx"] = mir_copy.bl_data["ant2rx"] = 0
-
-    if muck_corrchunk:
-        mir_copy.sp_data["corrchunk"] = 0
-
-    if hybrid:
-        # ASIC + SWARM files mark no correlator, and list SWARM's chunks from s49. Have
-        # s3 and s4 stand in for ASIC chunks (as s1 and s2).
-        band = mir_data.sp_data["iband"]
-        mir_copy.sp_data["correlator"] = 0
-        mir_copy.sp_data["iband"] = np.array([0, 49, 50, 1, 2])[band]
 
     if zero_bl:
         # Make one record a zero-length baseline, alongside a good one in its sideband
@@ -3302,18 +3303,6 @@ def test_mir_fix_v3(muck_antrx, muck_corrchunk, zero_bl, filever, hybrid):
         assert np.all(mir_copy.sp_data["vis_fac"] == 0)
         assert mir_copy.codes_data["filever"] == ["2"]
     mir_copy.codes_data._data[0]["code"] = "3"
-
-    if hybrid:
-        # Only SWARM's chunks get marked and numbered
-        swarm = np.isin(band, [1, 2])
-        assert np.all(mir_copy.sp_data["correlator"] == swarm)
-        assert np.all(mir_copy.sp_data["corrchunk"] == np.where(swarm, band, 0))
-        for item in ["correlator", "corrchunk", "iband"]:
-            mir_copy.sp_data[item] = mir_data.sp_data[item]
-
-        # Autos should match SWARM's chunks, and not the ASIC ones listed as s1 and s2
-        assert np.all(mir_copy.ac_data["iband"] == mir_data.ac_data["iband"] + 48)
-        mir_copy.ac_data["iband"] = mir_data.ac_data["iband"]
 
     for item in ["lst", "ara", "adec", "mjd"]:
         assert np.isclose(mir_copy.in_data[item], mir_data.in_data[item], atol=3e-4)
