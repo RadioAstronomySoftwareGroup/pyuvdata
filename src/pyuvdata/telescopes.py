@@ -59,10 +59,8 @@ KNOWN_TELESCOPES = {
         ),
     },
     "SMA": {
-        "location": EarthLocation.from_geodetic(
-            lat=Angle("19d49m27.13895s"),
-            lon=Angle("-155d28m39.08279s"),
-            height=4083.948144 * units.m,
+        "location": EarthLocation.from_geocentric(  # EHT VLBI position (pad 1 ant)
+            -5464555.493, -2492927.989, 2150797.176, unit="m"
         ),
         "Nants": 8,
         "antenna_diameters": 6.0,
