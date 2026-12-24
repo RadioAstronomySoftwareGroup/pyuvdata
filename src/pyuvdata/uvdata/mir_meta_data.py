@@ -3807,9 +3807,10 @@ class MirAcData(MirMetaData):
         # This bit of code is to warn of an unfortunately common problem with metadata
         # of MIR autos not being correctly recorded.
         if (file_size % get_rec_size(nchunks)) != 0:
-            for alt_nchunks in (nchunks << 1, 8):
+            for alt_nchunks in (nchunks << 1, 8, 4):
                 if (file_size % get_rec_size(alt_nchunks)) == 0:
-                    # Capture the most common long-standing bug, which halved nchunks
+                    # Capture the most common long-standing bug, which halved nchunks,
+                    # and 2016-10 to 2017-01, w/ 3 or 6 noted for records that hold 4
                     nchunks = alt_nchunks
             if (file_size % get_rec_size(nchunks)) != 0:
                 # Otherwise, go with the standard nchunks and raise a warning

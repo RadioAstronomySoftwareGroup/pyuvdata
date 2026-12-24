@@ -1374,6 +1374,29 @@ def test_mir_acdata_read_nchunks(mir_ac_data: MirAcData, nchunks):
     assert mir_ac_data == mir_ac_copy
 
 
+@pytest.mark.parametrize("nchunks", [3, 6])
+def test_mir_acdata_read_wrong_nchunks(mir_ac_data, tmp_path, nchunks):
+    """
+    Verify that records w/ room for 4 chunks are read right if their header has another
+    number, as those of 2016 October to 2017 January do.
+    """
+    record = np.zeros(1, [("hdr", OLD_AUTO_HEADER), ("data", "<f4", 8 * 16384)])
+    with open(tmp_path / "autoCorrelations", "wb") as file:
+        for inhid in range(1, 6):
+            hdr = record["hdr"]
+            hdr["antenna"], hdr["nchunks"], hdr["inhid"] = 8, nchunks, inhid
+            record.tofile(file)
+
+    mir_ac_data._nchunks = None
+    mir_ac_data.read(tmp_path)
+
+    assert np.array_equal(mir_ac_data["inhid"], np.repeat(np.arange(1, 6), 8))
+    assert np.array_equal(
+        mir_ac_data["corrchunk"], np.tile([1, 1, 2, 2, 3, 3, 4, 4], 5)
+    )
+    assert np.all(mir_ac_data["antenna"] == 8)
+
+
 @pytest.mark.parametrize("nchunks,nspec", [(2, 2), (4, 4), (2, 4)])
 def test_mir_acdata_read_single_rx(mir_ac_data, tmp_path, nchunks, nspec):
     # Cut the records down to the one receiver that older files have, in 3 integrations
