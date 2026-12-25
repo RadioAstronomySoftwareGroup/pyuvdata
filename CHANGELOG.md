@@ -16,7 +16,9 @@ entry (duplicate entries in the time array) resulted in a ValueError when runnin
 - A bug in `UVData.update_antenna_positions`, where w-projection was incorrectly
 applied when setting `delta_antpos=True`.
 - A bug in `UVData.write_ms` where the "SIGMA" column could contain unitialized values.
-
+- A bug in `UVBeam.__add__` where data from the second object were put in the wrong
+place if the two objects were sorted differently along an axis they both share (e.g.
+feeds, polarizations, frequencies or image axes).
 
 ## [3.2.9] - 2025-11-18
 
