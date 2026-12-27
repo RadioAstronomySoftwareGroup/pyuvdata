@@ -16,6 +16,7 @@ entry (duplicate entries in the time array) resulted in a ValueError when runnin
 - A bug in `UVData.update_antenna_positions`, where w-projection was incorrectly
 applied when setting `delta_antpos=True`.
 - A bug in `UVData.write_ms` where the "SIGMA" column could contain unitialized values.
+- A bug in `MWABeam._read_aee_jones` where dipole `amplitudes` were multiplied inside the complex delay exponential instead of scaling the complex voltage.
 
 
 ## [3.2.9] - 2025-11-18

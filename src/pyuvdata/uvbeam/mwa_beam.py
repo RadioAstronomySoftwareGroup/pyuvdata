@@ -791,8 +791,8 @@ class MWABeam(UVBeam):
         apparray_factor = np.zeros((2, n_freqs, n_theta, n_phi), dtype=complex)
         for fi, this_f in enumerate(freqs_use):
             k_conv = (2.0 * np.pi) * (this_f / constants.c.to("m/s").value)
-            delayline_term = np.exp(
-                -1j * 2.0 * np.pi * delays_sec * this_f * amplitudes
+            delayline_term = amplitudes * np.exp(
+                -1j * 2.0 * np.pi * delays_sec * this_f
             )
             if include_cross_feed_coupling:
                 port_current = np.dot(inv_z[fi], delayline_term.reshape(32)).reshape(

@@ -10,7 +10,7 @@ from astropy.io import fits
 from pyuvdata import ShortDipoleBeam, UVBeam, utils
 from pyuvdata.datasets import fetch_data
 from pyuvdata.testing import check_warnings
-from pyuvdata.uvbeam.mwa_beam import P1sin, P1sin_array
+from pyuvdata.uvbeam.mwa_beam import MWABeam, P1sin, P1sin_array
 
 
 @pytest.fixture()
@@ -557,3 +557,54 @@ def test_aee_zfile_errors(tmp_path, mwa_aee_files, change, errmsg):
 
     with pytest.raises(ValueError, match=errmsg):
         UVBeam.from_file(mwa_aee_files["jfile"], mwa_zfile=testfile)
+
+
+def test_aee_dipole_amplitudes_scale_voltage(tmp_path):
+    """Verify dipole amplitudes scale complex voltage rather than phase."""
+    jfile = str(tmp_path / "j_unit.fits")
+    zfile = str(tmp_path / "z_unit.fits")
+    phi, theta = np.meshgrid(np.array([0.0, 90.0]), np.array([0.0, 30.0]))
+    arr = np.zeros((4, 10), dtype=float)
+    arr[:, 0] = theta.T.flatten()
+    arr[:, 1] = phi.T.flatten()
+    arr[:, 2] = 1.0
+    arr[:, 6] = 1.0
+    hj = fits.PrimaryHDU(data=arr)
+    hj.header["freq"] = 150e6
+    fits.HDUList([hj]).writeto(jfile)
+
+    zdata = np.zeros((2, 32, 32), dtype=float)
+    zdata[0] = np.eye(32) * 100.0
+    hz = fits.PrimaryHDU(data=zdata)
+    hz.header["freq"] = 150e6
+    fits.HDUList([hz]).writeto(zfile)
+
+    beam = MWABeam()
+    amps_one = np.zeros((2, 16), dtype=float)
+    amps_one[:, 0] = 1.0
+    amps_all = np.ones((2, 16), dtype=float)
+    amps_half = np.full((2, 16), 0.5, dtype=float)
+    delays_zero = np.zeros((2, 16), dtype=int)
+    delays_five = np.full((2, 16), 5, dtype=int)
+
+    j_one, *_ = beam._read_aee_jones(
+        jfile, zfile=zfile, delays=delays_zero, amplitudes=amps_one
+    )
+    j_all, *_ = beam._read_aee_jones(
+        jfile, zfile=zfile, delays=delays_zero, amplitudes=amps_all
+    )
+    j_d5_all, *_ = beam._read_aee_jones(
+        jfile, zfile=zfile, delays=delays_five, amplitudes=amps_all
+    )
+    j_d5_half, *_ = beam._read_aee_jones(
+        jfile, zfile=zfile, delays=delays_five, amplitudes=amps_half
+    )
+
+    np.testing.assert_allclose(
+        np.abs(j_one[1, 0, 0, 0, 0]) / np.abs(j_all[1, 0, 0, 0, 0]),
+        1.0 / 16.0,
+        rtol=1e-6,
+    )
+    ratio_half = j_d5_half[1, 0, 0, 0, 0] / j_d5_all[1, 0, 0, 0, 0]
+    np.testing.assert_allclose(np.abs(ratio_half), 0.5, rtol=1e-6)
+    np.testing.assert_allclose(np.angle(ratio_half), 0.0, atol=1e-6)
