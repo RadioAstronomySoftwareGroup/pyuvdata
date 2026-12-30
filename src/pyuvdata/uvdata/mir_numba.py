@@ -19,10 +19,6 @@ import numpy as np
 # most negative int16, so it gets used as a flag instead.
 BAD_VAL = -32768
 
-# Record count below which callers should copy with numpy rather than calling
-# `copy_records`. Note that this may require some additional testing/tuning.
-COPY_KERNEL_MIN_RECS = 24
-
 
 @nb.njit(cache=True, parallel=True)
 def unpack_scaled(

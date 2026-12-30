@@ -23,7 +23,6 @@ from pyuvdata import UVData, utils
 from pyuvdata.datasets import fetch_data
 from pyuvdata.telescopes import known_telescope_location
 from pyuvdata.testing import check_warnings
-from pyuvdata.uvdata import mir_numba
 from pyuvdata.uvdata.mir import Mir
 from pyuvdata.uvdata.mir_parser import (
     COMPASS_LAYOUTS,
@@ -212,16 +211,6 @@ def _packdata_args(mir_data, data_type):
         attr._recpos_dict["start_idx"].astype(np.int64),
         attr._recpos_dict["end_idx"].astype(np.int64),
     )
-
-
-def _copy_raw(mir_data, packdata, hid_arr, sidx_arr, eidx_arr):
-    # Pick raw records out of a packed block and detach them, as is done on read.
-    raw_dict = {
-        hid: {"scale_fac": packdata[sidx], "data": packdata[(sidx + 1) : eidx]}
-        for hid, sidx, eidx in zip(hid_arr, sidx_arr, eidx_arr, strict=True)
-    }
-    mir_data._copy_scaled_inplace(raw_dict, packdata, sidx_arr, eidx_arr)
-    return raw_dict
 
 
 # Warnings raised whenever the (v3-format) test data set is read fresh from disk: the
@@ -586,6 +575,46 @@ def test_compass_incomplete_group(mir_data: MirParser, tmp_path, group):
         mir_data.read_compass_solns(filename)
 
 
+def test_compass_redux_flags_missing(mir_data: MirParser, compass_soln_copy):
+    """Asking for redux flags of a file without (all of) them names what is missing."""
+    if _compass_layout(compass_soln_copy) >= (0, 13):
+        # Some 0.13 files have a single dataset in place of the group
+        with h5py.File(compass_soln_copy, "r+") as file:
+            del file["flags/redux"]
+            file["flags/redux"] = np.zeros((1, 2, 1, 8, 2048), dtype=np.uint8)
+
+    mir_data.unload_data()
+    with pytest.raises(MirCompassError, match="missing required .* flags/redux/window"):
+        mir_data.read_compass_solns(compass_soln_copy, redux_flags="window")
+    mir_data.read_compass_solns(compass_soln_copy)
+
+
+def test_compass_hybrid(mir_data: MirParser, compass_soln_file):
+    """Test that solutions only go to SWARM records in ASIC + SWARM data."""
+    # Have s3 and s4 stand in for ASIC chunks, w/ the chunk numbers of SWARM's s1 and
+    # s2 but a different number of channels.
+    mir_data.unload_data()
+    mir_data.read_compass_solns(compass_soln_file)
+    ref_cal = mir_data._compass_cal
+    chunk = mir_data.sp_data["corrchunk"]
+    is_swarm = chunk < 3
+    mir_data.sp_data["corrchunk"] = np.array([0, 1, 2, 1, 2])[chunk]
+    mir_data.sp_data["correlator"] = is_swarm
+    mir_data.sp_data._recpos_dict["chan_avg"][~is_swarm] = 2
+
+    mir_data.read_compass_solns(compass_soln_file)
+    compass_cal = mir_data._compass_cal
+    assert np.all(compass_cal["bp_idx"][~is_swarm] == -1)
+    assert np.all(compass_cal["bp_idx"][chunk == 0] == -1)
+    assert np.all(compass_cal["bp_idx"][is_swarm & (chunk != 0)] >= 0)
+
+    # The flags of SWARM records are still those of their own integration
+    flag_bytes = compass_cal["flag_bytes"]
+    nbyte = ref_cal["flag_bytes"].shape[1]
+    assert not np.any(flag_bytes[~is_swarm])
+    assert np.array_equal(flag_bytes[is_swarm, :nbyte], ref_cal["flag_bytes"][is_swarm])
+
+
 def _matlab_pack_flags(flags):
     """
     Pack flags along the last axis the way COMPASS does in MATLAB.
@@ -688,6 +717,15 @@ def test_compass_flag_int_matching(
             # ...and the redux's flags are only in the middle one.
             file["flags/redux/window"][::2] = 0
             file["flags/redux/spectral"][::2] = 0
+
+    # Add neighbors on either side that are missing from the COMPASS file, and nearest
+    # to that same middle integration (though not as near as the one w/ the data).
+    in_data = np.repeat(mir_data.in_data._data, 3)
+    in_data["inhid"] += [-1, 0, 1]
+    in_data["mjd"] += np.array([-0.1, 0.0, 0.1]) / 86400
+    mir_data.in_data._data = in_data
+    mir_data.in_data._mask = np.ones(3, dtype=bool)
+    mir_data.in_data._set_header_key_index_dict()
 
     for entry in mir_data.vis_data.values():
         entry["flags"][:] = False
@@ -1116,20 +1154,24 @@ def test_make_packdata_matches_file(mir_data: MirParser):
 
 @pytest.mark.parametrize("data_type", ["cross", "auto"])
 @pytest.mark.parametrize("scale_data", [True, False])
-@pytest.mark.parametrize("move_ants", [False, True])
+@pytest.mark.parametrize("move_ants,n_int", [[False, 1], [True, 1], [False, 2]])
 def test_stream_integrations_batches(
-    mir_data: MirParser, data_type, scale_data, move_ants, tmp_path
+    mir_data: MirParser, data_type, scale_data, move_ants, n_int, tmp_path, request
 ):
     """Streaming in batches must hand back exactly what a single pass does.
 
     The batch size decides only how much is held at a time, so it must not change any
     value, and a batch larger than the number of integrations has to behave as a single
-    pass rather than falling off the end (the test data have just the one). Moving
-    antennas (and a factor for the visibilities) must likewise reach both alike, as
-    must a selection.
+    pass rather than falling off the end (the test data have just the one, which also
+    gets split in two so as to have more than one batch). Moving antennas (and a factor
+    for the visibilities) must likewise reach both alike, as must a selection.
     """
     if data_type == "auto" and not scale_data:
         pytest.skip("scale_data does not apply to the autos")
+    if n_int == 2:
+        if data_type == "auto":
+            pytest.skip("only the crosses are split between two integrations")
+        request.getfixturevalue("mir_data_two_int")
     if move_ants:
         _move_antenna(mir_data, tmp_path)
         _set_vis_fac(mir_data)
@@ -1148,13 +1190,13 @@ def test_stream_integrations_batches(
     streamed = {}
     inhid_list = []
     for inhid, idict in mir_data.stream_integrations(
-        data_type, batch=2, scale_data=scale_data
+        data_type, batch=(3 - n_int), scale_data=scale_data
     ):
         inhid_list.append(inhid)
         streamed.update(idict)
 
     # Integrations arrive in order, once each, w/ the records that are selected.
-    assert inhid_list == sorted(set(inhid_list))
+    assert inhid_list == [1, 2][:n_int]
     if data_type == "cross":
         assert set(streamed) == set(mir_data.sp_data["sphid"])
     _assert_records_equal(streamed, expected)
@@ -1457,7 +1499,8 @@ def mir_data_two_int(mir_data: MirParser):
     bl_data["inhid"][bl_data["blhid"] > 2] = 2
     sp_data["inhid"][sp_data["blhid"] > 2] = 2
     int_dict = mir_data._file_dict[mir_data.filepath]["cross"]["int_dict"]
-    int_dict[2] = {**int_dict[1], "inhid": 2}
+    # Same spot on disk, so the header there still has the original inhid
+    int_dict[2] = int_dict[1]
 
     yield mir_data
 
@@ -1591,8 +1634,7 @@ def test_load_data_withdrawn_kwargs(mir_data: MirParser, kwarg, value):
     _assert_records_equal(mir_data.raw_data, ref)
 
 
-@pytest.mark.parametrize("scale_data", [True, False])
-def test_unpack_old_vis_format(mir_data: MirParser, scale_data):
+def test_unpack_old_vis_format(mir_data: MirParser):
     """Verify that big-endian (old format) packed data unpack identically.
 
     Numba has no array type for non-native byte order, so handing an old-format block
@@ -1605,8 +1647,6 @@ def test_unpack_old_vis_format(mir_data: MirParser, scale_data):
     assert not old_packdata.dtype.isnative
     assert np.array_equal(packdata, old_packdata)
 
-    # The raw path has to hand values back in the order they were recorded in, so
-    # `_copy_scaled_inplace` falls back to numpy rather than converting them.
     nrec = len(idx_args[0])
     unpack = partial(
         mir_data._unpack_scaled,
@@ -1617,8 +1657,6 @@ def test_unpack_old_vis_format(mir_data: MirParser, scale_data):
         chan_shift_arr=np.zeros(nrec, dtype=int),
         chan_frac_arr=np.zeros(nrec, dtype=float),
     )
-    if not scale_data:
-        unpack = partial(_copy_raw, mir_data)
     _assert_records_equal(unpack(old_packdata, *idx_args), unpack(packdata, *idx_args))
 
 
@@ -1637,26 +1675,6 @@ def test_unpack_unscaled_matches_isnan(mir_data: MirParser):
         packdata.astype(packdata.dtype.newbyteorder()), hid_arr, sidx_arr, eidx_arr
     )
     _assert_records_equal(swap_dict, data_dict)
-
-
-def test_copy_scaled_inplace_kernel_and_numpy_agree(mir_data: MirParser, monkeypatch):
-    """Both sides of the COPY_KERNEL_MIN_RECS threshold must produce the same values.
-
-    The threshold is moved rather than the record count, since the test data set has
-    fewer records than the default threshold and the point here is that the numpy and
-    kernel copies agree on identical input.
-    """
-    args = _packdata_args(mir_data, "cross")
-    # A threshold above the record count has numpy make the copies, one below the kernel
-    monkeypatch.setattr(mir_numba, "COPY_KERNEL_MIN_RECS", len(args[1]) + 1)
-    numpy_side = _copy_raw(mir_data, *args)
-    monkeypatch.setattr(mir_numba, "COPY_KERNEL_MIN_RECS", 1)
-    kernel_side = _copy_raw(mir_data, *args)
-
-    _assert_records_equal(kernel_side, numpy_side)
-    # Both paths must detach the records from the (possibly read-only) block.
-    for rec in [*numpy_side.values(), *kernel_side.values()]:
-        assert rec["data"].flags.writeable
 
 
 def test_apply_tsys_errs(mir_data):

@@ -49,9 +49,8 @@ from .mir_meta_data import (
 
 __all__ = ["MirParser", "MirPackdataError", "MirCompassError"]
 
-# Number of scattered reads to make in one go. Testing showed that 16 threads was the
-# sweet spot for performance for both NAS and local (laptop) storage.
-SCATTER_READ_THREADS = 16
+# Number of scattered reads to make in one go.
+SCATTER_READ_THREADS = 8
 
 # Records closer together than this (in bytes) are cheaper to grab in a single read.
 SCATTER_READ_GAP = 131072
@@ -1213,52 +1212,6 @@ class MirParser:
             for hid, off, nch in zip(hid_arr, out_off, nchan_arr, strict=True)
         }
 
-    @classmethod
-    def _copy_scaled_inplace(cls, data_dict, packdata, sidx_arr, eidx_arr):
-        """
-        Copy raw records into a single writable block.
-
-        Note that this is an internal helper function which is not meant for general
-        use. This function copies raw data so as to allow the underlying data to be
-        manipulated (particularly if the data is read-only).
-
-        Parameters
-        ----------
-        data_dict : dict
-            A dict in the format of `raw_data`, with items "scale_fac" and "data".
-            Modified in place.
-        packdata : ndarray of int16
-            Packed data block for a single integration.
-        sidx_arr : ndarray of int
-            Start index of each spectral record within `packdata`.
-        eidx_arr : ndarray of int
-            End index of each spectral record within `packdata`.
-        """
-        nvals_arr = eidx_arr - sidx_arr
-        # Note the byte-order check -- the kernel cannot take big-endian data
-        if (
-            len(sidx_arr) < mir_numba.COPY_KERNEL_MIN_RECS
-            or not packdata.dtype.isnative
-        ):
-            for idict, sidx, eidx in zip(
-                data_dict.values(), sidx_arr, eidx_arr, strict=True
-            ):
-                rec = packdata[sidx:eidx].copy()
-                idict["scale_fac"] = rec[0]
-                idict["data"] = rec[1:]
-            return
-
-        # Starting position of each record in the output
-        out_off = np.cumsum(nvals_arr) - nvals_arr
-        data_out = np.empty(int(nvals_arr.sum()), dtype=packdata.dtype)
-        mir_numba.copy_records(packdata, sidx_arr, nvals_arr, out_off, data_out)
-
-        for idict, off, nvals in zip(
-            data_dict.values(), out_off, nvals_arr, strict=True
-        ):
-            idict["scale_fac"] = data_out[off]
-            idict["data"] = data_out[(off + 1) : (off + nvals)]
-
     @staticmethod
     def _convert_vis_to_raw(vis_dict) -> dict:
         """
@@ -1400,8 +1353,6 @@ class MirParser:
         data_dict : dict
             Spectral records for this integration, keyed on header key.
         """
-        no_chavg = np.all(chavg_arr == 1)
-
         if common_scale and scale_data:
             # Calibration, shift and averaging, all in one super-kernel!
             data_dict = self._unpack_scaled(
@@ -1419,16 +1370,11 @@ class MirParser:
             )
             return data_dict
         elif common_scale:
-            # Pass along the raw crosses. Note that the dict construct here is
-            # relatively light weight - construct it either for copying later for
-            # for channel averaging.
+            # Pass along the raw crosses, as views into packdata.
             data_dict = {
                 hid: {"scale_fac": packdata[sidx], "data": packdata[(sidx + 1) : eidx]}
                 for hid, sidx, eidx in zip(hid_arr, sidx_arr, eidx_arr, strict=True)
             }
-            if no_chavg:
-                # Force the copy in case of a read-only memory map
-                self._copy_scaled_inplace(data_dict, packdata, sidx_arr, eidx_arr)
             if np.any(chan_shift_arr != 0) or np.any(chan_frac_arr != 0):
                 # Shift before averaging. Since frac is always < 1, the whole channel
                 # shift from _generate_chanshift_kernel is always 0 (hence the _).
@@ -1443,7 +1389,7 @@ class MirParser:
             # Un-scaled (float) records, i.e. autos.
             data_dict = self._unpack_unscaled(packdata, hid_arr, sidx_arr, eidx_arr)
 
-        if not no_chavg:
+        if np.any(chavg_arr != 1):
             chavg_call(data_dict, chavg_arr)
 
         return data_dict
@@ -4211,9 +4157,10 @@ class MirParser:
         # split apart in order to match for MirParser format. We can match each sphid
         # to a particular paring of antennas and polarizations/receivers, sideband,
         # and spectral chunk, so we use the dict below to map that sequence to a
-        # particular sphid, for later use.
+        # particular sphid, for later use. Only SWARM records are matched, since chunks
+        # of the ASIC correlator can share the same numbers.
         sphid_dict = {}
-        for sphid, inhid, ant1, rx1, ant2, rx2, sb, chunk in zip(
+        for sphid, inhid, ant1, rx1, ant2, rx2, sb, chunk, correlator in zip(
             self.sp_data["sphid"],
             self.sp_data["inhid"],
             self.bl_data.get_value("iant1", index=sp_bl_map),
@@ -4222,9 +4169,11 @@ class MirParser:
             self.bl_data.get_value("ant2rx", index=sp_bl_map),
             self.bl_data.get_value("isb", index=sp_bl_map),
             self.sp_data["corrchunk"],
+            self.sp_data["correlator"],
             strict=True,
         ):
-            sphid_dict[(inhid, ant1, rx1, ant2, rx2, sb, chunk)] = sphid
+            if correlator == 1:
+                sphid_dict[(inhid, ant1, rx1, ant2, rx2, sb, chunk)] = sphid
 
         # Map for matching receiver code to antenna letter index (A=0, B=1)
         rx_map = {0: 0, 1: 0, 2: 1, 3: 1}
@@ -4293,7 +4242,12 @@ class MirParser:
                 )
 
             layout = COMPASS_LAYOUTS[version[:2]]
-            missing = [key for key in layout.values() if key not in file]
+            required = list(layout.values())
+            if redux_flags != "off":
+                required += [
+                    f"flags/redux/{name}" for name in ["window", "spectral", "meta"]
+                ]
+            missing = [key for key in required if key not in file]
             if missing:
                 raise MirCompassError(
                     f"COMPASS solution file {filename} is missing required dataset(s): "
@@ -4416,11 +4370,14 @@ class MirParser:
             # integration takes the nearest COMPASS timestamp within 0.5 seconds (in
             # units of Julian days). The nearest rather than any match, since the
             # first dump after a change of integration length is stamped early, and
-            # can land that close to the one before it.
-            atol = 0.5 / 86400
+            # can land that close to the one before it. COMPASS may have dropped one of
+            # such a pair, so each timestamp in turn keeps the closest integration.
+            min_sep = np.full(len(mjd_compass), 0.5 / 86400)
             for inhid, mjd in zip(inhid_arr, mjd_mir, strict=True):
-                idx = np.argmin(np.abs(mjd_compass - mjd))
-                if abs(mjd_compass[idx] - mjd) <= atol:
+                sep = np.abs(mjd_compass - mjd)
+                idx = np.argmin(sep)
+                if sep[idx] < min_sep[idx]:
+                    min_sep[idx] = sep[idx]
                     index_dict[idx] = inhid
 
             # Pull out some metadata here for parsing the individual solutions. The
@@ -4639,6 +4596,12 @@ class MirParser:
                 strict=True,
             )
         )
+        # COMPASS only processes SWARM data.
+        is_swarm = self.sp_data.get_value("correlator", use_mask=False) == 1
+        key_list = [
+            key if swarm else None
+            for key, swarm in zip(key_list, is_swarm, strict=True)
+        ]
 
         compass_cal = {
             "bp_idx": np.full(nrec, -1, dtype=int),
