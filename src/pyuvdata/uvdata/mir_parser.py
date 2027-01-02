@@ -19,7 +19,7 @@ from functools import partial
 import h5py
 import numpy as np
 from astropy import constants as const
-from astropy.time import Time
+from astropy.time import Time, TimeDelta
 
 from .. import utils
 from ..telescopes import known_telescope_location
@@ -2737,12 +2737,11 @@ class MirParser:
         unique_bands = np.unique(self.sp_data._data["iband"])
         sel_mask = np.isin(self.ac_data._data["iband"], unique_bands)
 
-        self.ac_data._data = self.ac_data._data[sel_mask]
-        self.ac_data._mask = np.zeros(self.ac_data._size, dtype=bool)
-
-        # Set up the header index for the object, and then construct the header key dict
+        # Replace the table (which also clears the key index and any stored values),
+        # with all records marked as bad until they are matched up below.
+        self.ac_data.set_data(self.ac_data._data[sel_mask])
+        self.ac_data._mask[:] = False
         self.ac_data._data["achid"] = np.arange(1, self.ac_data._size + 1)
-        self.ac_data._set_header_key_index_dict()
 
         # Grab references to the underlying recarrays themselves, since we're going to
         # be doing a lot of lookups and want to avoid repeated attribute access.
@@ -2822,10 +2821,6 @@ class MirParser:
                 f"where expected ({', '.join(sorted(varied))}), using median values."
             )
 
-        # Finally, clear out any stored values we may have accumulated from the above
-        # operations, since we don't want reset to clear them out.
-        self.ac_data._stored_values = {}
-
     @staticmethod
     def _read_git_hash(filepath) -> dict:
         """
@@ -2858,6 +2853,96 @@ class MirParser:
                     git_hash[name] = value if is_hash else None
 
         return git_hash
+
+    def _read_metadata(self, filepath, metadata=None):
+        """
+        Read the metadata tables and "gitHash" file of a Mir data set.
+
+        Note that this is an internal helper function, not intended for general users.
+
+        Parameters
+        ----------
+        filepath : str
+            Path of the directory containing the Mir data set.
+        metadata : list of str
+            Names of the metadata attributes to read (e.g., ["in_data", "codes_data"]).
+            Default is to read all of them.
+
+        Raises
+        ------
+        ValueError
+            If `metadata` is empty, or has an entry that is not a metadata attribute.
+        """
+        if metadata is None:
+            metadata = list(self._metadata_attrs)
+        elif not metadata or not set(metadata) <= set(self._metadata_attrs):
+            raise ValueError(
+                "metadata must be a list with one or more of "
+                f"{list(self._metadata_attrs)}."
+            )
+
+        # Read the metadata tables concurrently via threading. The list call helps
+        # raise any exceptions that occur.
+        attr_list = [self._metadata_attrs[name] for name in metadata]
+        with ThreadPoolExecutor(max_workers=len(attr_list)) as pool:
+            list(pool.map(lambda attr: attr.read(filepath), attr_list))
+
+        # Note where the data came from.
+        self.filepath = filepath
+        self._git_hash = self._read_git_hash(filepath)
+
+    def get_build(self, program="dataCatcher") -> str | None:
+        """
+        Get the build of the online software that recorded the data.
+
+        Parameters
+        ----------
+        program : str
+            Name of the program, as listed in the "gitHash" file of the data set.
+            Default is "dataCatcher".
+
+        Returns
+        -------
+        build : str or None
+            First 9 characters of the git hash of the build of `program`, or None if
+            no valid one is recorded.
+        """
+        git_hash = self._git_hash.get(program)
+
+        return None if git_hash is None else git_hash[:9]
+
+    def get_int_times(self) -> Time:
+        """
+        Get the time at the middle of each integration, as recorded.
+
+        The times are made from the "ref_time" codes (i.e., the date) and the "dhrs"
+        field (hours since midnight), reported in UTC hours.
+
+        Returns
+        -------
+        int_times : astropy.time.Time
+            UTC time of each integration in `in_data` (whether or not it is masked).
+
+        Raises
+        ------
+        ValueError
+            If a "ref_time" code is missing or cannot be read as a date.
+        """
+        midnight_dict = {
+            icode: Time(date, scale="utc").jd
+            for icode, date in self.codes_data.get_ref_dates().items()
+        }
+        iref_time = self.in_data._data["iref_time"].tolist()
+        try:
+            midnight = [midnight_dict[icode] for icode in iref_time]
+        except KeyError as err:
+            raise ValueError(
+                f"An integration refers to ref_time code {err}, which does not exist."
+            ) from err
+
+        # Add the hours as a TimeDelta, since a UTC day with a leap second is longer.
+        hours = TimeDelta(self.in_data._data["dhrs"] * 3600.0, format="sec")
+        return Time(midnight, format="jd", scale="utc") + hours
 
     def read(
         self,
@@ -2953,16 +3038,9 @@ class MirParser:
         # is meant to be a stopgap solution.
         filever = None
         if None in [make_metadata_compliant, old_vis_format, nchunks]:
-            try:
-                temp_codes = MirCodesData(
-                    filepath[0] if isinstance(filepath, list) else filepath
-                )
-                filever = int(temp_codes["filever"][0])
-            except MirMetaError:  # pragma: nocover
-                # v1 is the only version without this particular code. Don't cover this
-                # since it's a particular file version that we don't want to have to
-                # add to the testing data depot.
-                filever = 1
+            filever = MirCodesData(
+                filepath[0] if isinstance(filepath, list) else filepath
+            ).get_filever()
 
         if make_metadata_compliant is None:
             # Every version gets checked: v0-v2 need metadata plugged in for the
@@ -2995,16 +3073,9 @@ class MirParser:
 
         filepath = os.path.abspath(filepath)
 
-        # Read the metadata tables concurrently via threading. The list call helps
-        # raise any exceptions that occur.
-        attr_list = list(self._metadata_attrs.values())
-        with ThreadPoolExecutor(max_workers=len(attr_list)) as pool:
-            list(pool.map(lambda attr: attr.read(filepath), attr_list))
-
-        # Note where the data came from, and call the hook now (if there is one), such
-        # that everything below works with the metadata as it leaves them.
-        self.filepath = filepath
-        self._git_hash = self._read_git_hash(filepath)
+        # Read the metadata tables, and call the hook now (if there is one), such that
+        # everything below works with the metadata as it leaves them.
+        self._read_metadata(filepath)
         if mir_hook is not None:
             mir_hook(self)
 
@@ -3120,7 +3191,7 @@ class MirParser:
             raise ValueError(
                 "update only supports cross-correlation data from a single data set."
             )
-        if int(self.codes_data["filever"][0]) < 4:
+        if self.codes_data.get_filever() < 4:
             # Really this is meant for _new_ data.
             raise ValueError("update only supports MIR file versions 4 and later.")
 
@@ -5266,10 +5337,7 @@ class MirParser:
                         "unknown receiver configuration. Skipping doppler correction."
                     )
                     return
-                elif (
-                    "filever" not in self.codes_data.get_code_names()
-                    or self.codes_data["filever"][0] in ("2", "3", "4")
-                ):
+                elif self.codes_data.get_filever() in (1, 2, 3, 4):
                     # Everyone's off by the common multiplier for RxA (wheee!)
                     freq_shift *= mult_rxa
                 elif mult_rxb != 0 and mult_rxa != mult_rxb:
@@ -5340,10 +5408,7 @@ class MirParser:
         with what the Mir.read method needs for populating a UVData object. Only data
         sets recorded prior to 2020 need these modifications.
         """
-        if (
-            "filever" in self.codes_data.get_code_names()
-            and self.codes_data["filever"][0] != "2"
-        ):
+        if self.codes_data.get_filever() not in (1, 2):
             # If the file version is already >= 3.0, then this is basically a no-op
             return
 
@@ -5352,13 +5417,6 @@ class MirParser:
             "compliant for reading in with pyuvdata. Note that this may cause spurious "
             "warnings about per-baseline records varying when filling a UVData object."
         )
-
-        from datetime import datetime
-
-        from astropy.time import Time
-
-        from .. import utils
-        from ..telescopes import known_telescope_location
 
         # First thing -- we only want modern (i.e., SWARM) data, since the older (ASIC)
         # data is not currently supported by the data handling tools, due to changes
@@ -5369,24 +5427,10 @@ class MirParser:
         telescope_location = known_telescope_location("SMA")
 
         # in_data updates: mjd, lst, ara, adec
-        # First sort out the time stamps using the day reference inside codes_data, and
-        # then adding the delta from midnight (dhrs)
-        mjd_day_dict = self.codes_data["ref_time"]
-        for key, value in mjd_day_dict.items():
-            if isinstance(value, str):
-                mjd_day_dict[key] = Time(
-                    datetime.strptime(value, "%b %d, %Y"), scale="utc"
-                ).mjd
-
-        mjd_arr = (self.in_data["dhrs"] / 24.0) + np.array(
-            [mjd_day_dict[idx] for idx in self.in_data["iref_time"]]
-        )
-
-        # Tally the JD dates, since that's used for various helper functions
-        jd_arr = Time(mjd_arr, format="mjd", scale="utc").jd
-
-        # Also, convert MJD back into the expected TT timescale
-        mjd_arr = Time(mjd_arr, format="mjd", scale="utc").tt.mjd
+        # The helper functions use JD (in UTC), whereas the mjd field is in TT.
+        int_times = self.get_int_times()[self.in_data._mask]
+        jd_arr = int_times.jd
+        mjd_arr = int_times.tt.mjd
 
         # Calculate the LST at the time of obs
         lst_arr = (12.0 / np.pi) * utils.get_lst_for_time(
@@ -5482,9 +5526,7 @@ class MirParser:
 
         # For vis_fac, this should be zero _unless_ this is v1 (filever is not set),
         # which had an extra factor of sqrt(2) applied to the crosses (reasons unknown).
-        self.sp_data["vis_fac"] = (
-            0 if ("filever" in self.codes_data.get_code_names()) else (0.5**0.5)
-        )
+        self.sp_data["vis_fac"] = 0.5**0.5 if self.codes_data.get_filever() == 1 else 0
 
         # Clear the stored values so that reset doesn't use outdated cached data.
         self.in_data._stored_values = {}
@@ -5499,16 +5541,11 @@ class MirParser:
         function will make necessary adjustments to the metadata to ensure it is
         compliant with MIR file version 4.
         """
-        if "filever" in self.codes_data.get_code_names() and self.codes_data["filever"][
-            0
-        ] not in ("2", "3"):
+        if self.codes_data.get_filever() not in (1, 2, 3):
             # If the file version is already >= 4.0, then this is basically a no-op
             return
 
-        if (
-            "filever" in self.codes_data.get_code_names()
-            and self.codes_data["filever"][0] == "3"
-        ):
+        if self.codes_data.get_filever() == 3:
             # Older versions already warn on their way through _make_v3_compliant
             warnings.warn(
                 "Pre v.4 MIR file format detected, updating metadata to make it "
@@ -5719,10 +5756,7 @@ class MirParser:
             Minimum change in position between integrations for the source to count as
             having moved. Default is 10, units are arcminutes.
         """
-        if (
-            "filever" not in self.codes_data.get_code_names()
-            or int(self.codes_data["filever"][0]) < 3
-        ):
+        if self.codes_data.get_filever() < 3:
             return
 
         import erfa

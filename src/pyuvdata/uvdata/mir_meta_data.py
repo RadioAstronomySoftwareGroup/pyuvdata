@@ -14,6 +14,7 @@ import copy
 import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -1001,6 +1002,38 @@ class MirMetaData:
             discard_flagged=discard_flagged,
             fast_concat=fast_concat,
         )
+
+    def set_data(self, data):
+        """
+        Replace all rows of the metadata.
+
+        Note that this marks all rows as good, and that `reset` cannot undo it. For the
+        `sp_data` and `ac_data` of a MirParser object, this also clears the record of
+        where the visibilities are within the file, so call it within a `mir_hook` if
+        they are to be loaded.
+
+        Parameters
+        ----------
+        data : ndarray
+            The new table, one-dimensional and with the dtype of the object.
+
+        Raises
+        ------
+        ValueError
+            If `data` is not a one-dimensional ndarray with the dtype of the object.
+        """
+        if (
+            not isinstance(data, np.ndarray)
+            or data.dtype != self.dtype
+            or data.ndim != 1
+        ):
+            raise ValueError("data must be a 1D ndarray with the dtype of the object.")
+
+        self._data = data
+        self._mask = np.ones(self._size, dtype=bool)
+        self._stored_values = {}
+        self._recpos_dict = None
+        self._set_header_key_index_dict()
 
     def copy(self, skip_data=False) -> MirMetaData:
         """
@@ -3562,6 +3595,108 @@ class MirCodesData(MirMetaData):
             return dict(zip(codes + icodes, icodes + codes, strict=True))
         else:
             return (codes, icodes) if return_icode else codes
+
+    def get_filever(self) -> int:
+        """
+        Get the version of the Mir file format.
+
+        Returns
+        -------
+        filever : int
+            The version recorded in the "filever" code (whether or not it is masked),
+            or 1 if there is no such code (only version 1 lacks it).
+        """
+        filever = self._data["code"][self._data["v_name"] == "filever"]
+
+        return int(filever[0]) if filever.size else 1
+
+    def get_ref_dates(self, *, skip_bad=False) -> dict:
+        """
+        Get the UTC dates recorded in the "ref_time" codes.
+
+        Parameters
+        ----------
+        skip_bad : bool
+            If set to True, skip codes that cannot be read as a date, rather than
+            raising an error. Default is False.
+
+        Returns
+        -------
+        ref_dates : dict
+            Dictionary with the indexing values ("iref_time") as keys and the dates
+            (as datetime objects) as values. Masked codes are included.
+
+        Raises
+        ------
+        ValueError
+            If a code cannot be read as a date and `skip_bad=False`.
+        """
+        is_date = self._data["v_name"] == "ref_time"
+        ref_dates = {}
+        for icode, code in self._data[["icode", "code"]][is_date].tolist():
+            try:
+                ref_dates[icode] = datetime.strptime(code, "%b %d, %Y")
+            except ValueError as err:
+                if not skip_bad:
+                    raise ValueError(
+                        f"Cannot read a ref_time code as a date: {err}"
+                    ) from err
+
+        return ref_dates
+
+    def add_code(self, v_name, code, *, icode=None, ncode=1) -> int:
+        """
+        Add a code (i.e., one row) to the metadata.
+
+        The row is added to the end and marked as good. Note that `reset` does not
+        remove it.
+
+        Parameters
+        ----------
+        v_name : str
+            Name of the code type (e.g., "source"), which can be a new one.
+        code : str
+            Text of the code.
+        icode : int
+            Indexing value for the code. Default is one more than the highest in use
+            for `v_name` (or 0 if there are none).
+        ncode : int
+            Value for the "ncode" field. Default is 1.
+
+        Returns
+        -------
+        icode : int
+            Indexing value of the new code.
+
+        Raises
+        ------
+        ValueError
+            If `v_name` or `code` is too long to be stored or is not ASCII, or if
+            `icode` is already in use for `v_name`.
+        """
+        for name, text in (("v_name", v_name), ("code", code)):
+            if not text.isascii():
+                raise ValueError(f'"{text}" has non-ASCII characters.')
+            if len(text) > self._binary_dtype[name].itemsize:
+                raise ValueError(f'"{text}" is too long for the {name} field.')
+
+        in_use = self._data["icode"][self._data["v_name"] == v_name].tolist()
+        if icode is None:
+            icode = max(in_use, default=-1) + 1
+        elif icode in in_use:
+            raise ValueError(f"There already is a {v_name} code with icode={icode}.")
+
+        new_row = np.array([(v_name, icode, code, ncode)], dtype=self.dtype)
+        self._data = np.concatenate([self._data, new_row])
+        self._mask = np.append(self._mask, True)
+
+        # Add the row to the stored values as well, so that reset still works, and have
+        # the index rebuilt.
+        for name, values in self._stored_values.items():
+            self._stored_values[name] = np.append(values, new_row[name])
+        self._set_header_key_index_dict()
+
+        return icode
 
     def _generate_new_header_keys(self, other):
         """

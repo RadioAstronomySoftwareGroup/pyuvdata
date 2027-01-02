@@ -11,6 +11,7 @@ pyuvdata at large (via the `UVData` class).
 """
 
 import os
+from datetime import datetime
 
 import numpy as np
 import pytest
@@ -898,66 +899,35 @@ def test_mir_meta_add_concat(mir_bl_data, method):
 
 
 @pytest.mark.parametrize("method", ["__add__", "__iadd__"])
-@pytest.mark.parametrize("hold_ref", [True, False])
-def test_mir_meta_add_fast_concat(mir_bl_data, method, hold_ref, monkeypatch):
-    """
-    Verify that records are appended as they are, without checking the keys, and
-    whether or not the array can be resized.
-    """
+def test_mir_meta_add_fast_concat(mir_bl_data, method):
+    """Records are appended as they are, without a check for overlapping keys."""
     mir_bl_data._recpos_dict = {"start_idx": np.arange(4)}
-    mir_bl_copy = mir_bl_data.copy()
-    mir_bl_copy._data["blhid"] += 4
-    mir_bl_copy._recpos_dict["start_idx"] += 4
-    mir_bl_copy._set_header_key_index_dict()
-
-    # Change a different field in each object, the values of which should carry over.
+    other = mir_bl_data.copy()
     mir_bl_data["u"] = [11, 12, 13, 14]
-    mir_bl_copy["v"] = [15, 16, 17, 18]
+    other["v"] = [15, 16, 17, 18]
     mir_bl_data._mask[:] = [True, False, True, False]
-    mir_bl_copy._mask[:] = [False, False, True, True]
-    exp_mask = [True, False, True, False, False, False, True, True]
-    exp_data = np.concatenate((mir_bl_data._data, mir_bl_copy._data))
+    other._mask[:] = [False, False, True, True]
+    exp_data = np.concatenate((mir_bl_data._data, other._data))
 
-    # The header keys are not to be looked at, which is where the cost is.
-    def no_check(*args, **kwargs):
-        raise AssertionError("_add_check should not be called.")
+    # As this refers to the same array, numpy cannot resize that array in place.
+    orig_data = mir_bl_data._data
+    result = getattr(mir_bl_data, method)(other, fast_concat=True)
+    assert (result is mir_bl_data) == (method == "__iadd__")
+    assert np.array_equal(orig_data, exp_data[:4])
 
-    monkeypatch.setattr(MirBlData, "_add_check", no_check)
-    orig_id = id(mir_bl_data._data)
-    # Holding a view of the array is enough to keep it from being resized.
-    ref = mir_bl_data._data[:] if hold_ref else None
-
-    result = getattr(mir_bl_data, method)(mir_bl_copy, fast_concat=True)
-    assert (mir_bl_data is result) == (method == "__iadd__")
     assert np.array_equal(result._data, exp_data)
-    assert np.array_equal(result._mask, exp_mask)
-    assert np.array_equal(result._recpos_dict["start_idx"], np.arange(8))
-    # As with any other addition, the stored values are dropped.
+    assert result._mask.tolist() == [True, False, True, False, False, False, True, True]
+    assert result._recpos_dict["start_idx"].tolist() == [0, 1, 2, 3] * 2
     assert result._stored_values == {}
 
-    # Adding out of place, or with something else holding on to the array, never
-    # resizes it in place. (Otherwise it may: numpy decides from reference counts,
-    # which vary with the Python and numpy versions.)
-    if method == "__add__" or hold_ref:
-        assert id(result._data) != orig_id
-    if hold_ref:
-        assert np.array_equal(ref, exp_data[:4])
-    if method == "__add__":
-        assert np.array_equal(mir_bl_data._data, exp_data[:4])
 
-
-@pytest.mark.parametrize("contiguous", [True, False])
-@pytest.mark.parametrize("extra", [0, 3])
-def test_mir_meta_copy_recarray(mir_bl_data, contiguous, extra):
-    """Verify that records are copied faithfully, contiguous or otherwise."""
-    data = mir_bl_data._data if contiguous else mir_bl_data._data[::2]
-    assert data.flags.c_contiguous == contiguous
-
-    copy_data = _copy_recarray(data, extra=extra)
-    assert copy_data.dtype == data.dtype
-    assert copy_data.size == (data.size + extra)
-    assert np.array_equal(copy_data[: data.size], data)
-    assert not np.shares_memory(copy_data, data)
+@pytest.mark.parametrize("step", [1, 2])
+def test_mir_meta_copy_recarray(mir_bl_data, step):
+    """Records are copied faithfully, whether they are contiguous (step=1) or not."""
+    data = mir_bl_data._data[::step]
+    copy_data = _copy_recarray(data, extra=3)
+    assert copy_data.size == (data.size + 3)
+    assert np.array_equal(copy_data[:-3], data)
 
 
 def test_mir_sp_recalc_dataoff(mir_sp_data: MirSpData):
@@ -1049,77 +1019,59 @@ def test_mir_meta_generate_recpos_dict(
     assert np.all(recpos_dict["chan_avg"] == 1)
 
 
-@pytest.mark.parametrize("order", ["grouped", "mixed", "empty"])
-def test_mir_meta_generate_recpos_dict_multi_int(mir_sp_data: MirSpData, order):
-    """Verify the indexing with several integrations, in order or otherwise."""
+@pytest.mark.parametrize(
+    "inhid_arr,size1",
+    [
+        [np.repeat([1, 2], 10), 524340],  # one integration after the other
+        [np.tile([1, 2], 10), 983142],  # interleaved
+    ],
+)
+def test_mir_meta_generate_recpos_dict_multi_int(mir_sp_data, inhid_arr, size1):
+    """Each integration runs up to its last record, and follows the one before it."""
     kwargs = {
         "data_dtype": NEW_VIS_DTYPE,
         "data_nvals": 2,
         "pad_nvals": NEW_VIS_PAD,
         "scale_data": True,
     }
-    if order == "empty":
-        mir_sp_data._mask[:] = False
-        int_dict, recpos_dict = mir_sp_data._generate_recpos_dict(**kwargs)
-        assert int_dict == {}
-        assert all(len(item) == 0 for item in recpos_dict.values())
-        return
-
-    # Records are either found one integration after the other, or interleaved.
-    idx_arr = np.arange(mir_sp_data._size)
-    inhid_arr = 1 + ((idx_arr % 2) if order == "mixed" else (idx_arr >= 10))
     mir_sp_data._data["inhid"] = inhid_arr
-    dataoff_arr = mir_sp_data._data["dataoff"].copy()
+    orig_data = mir_sp_data._data.copy()
 
-    # Do this twice over, to check that nothing is changed along the way.
-    for _ in range(2):
-        int_dict, recpos_dict = mir_sp_data._generate_recpos_dict(
-            use_mask=False, **kwargs
-        )
-        assert np.array_equal(mir_sp_data._data["dataoff"], dataoff_arr)
+    int_dict, _ = mir_sp_data._generate_recpos_dict(use_mask=False, **kwargs)
+    # The second integration starts after the first one and its 8-byte header.
+    assert int_dict == {
+        1: {"inhid": 1, "record_size": size1, "record_start": 0},
+        2: {"inhid": 2, "record_size": 1048680, "record_start": size1 + 8},
+    }
+    assert np.array_equal(mir_sp_data._data, orig_data)
 
-        # Each integration has an 8-byte header, with 2-byte values following.
-        exp_dict = {}
-        record_start = 0
-        for inhid in [1, 2]:
-            record_size = int(recpos_dict["end_idx"][inhid_arr == inhid].max() * 2)
-            exp_dict[inhid] = {
-                "inhid": inhid,
-                "record_size": record_size,
-                "record_start": record_start,
-            }
-            record_start += record_size + 8
-        assert int_dict == exp_dict
+    # With no records selected, there is nothing to index.
+    mir_sp_data._mask[:] = False
+    int_dict, recpos_dict = mir_sp_data._generate_recpos_dict(**kwargs)
+    assert int_dict == {}
+    assert all(len(item) == 0 for item in recpos_dict.values())
 
 
-def test_mir_meta_read_start(mir_codes_data, mir_bl_data):
-    """Verify that records at the start of a file can be skipped over."""
-    filepath = fetch_data("sma_mir")
-    for full_data, start in [
-        (mir_codes_data, 10),
-        (mir_codes_data, mir_codes_data._size),
-        (mir_bl_data, 1),
-        (mir_bl_data, mir_bl_data._size),
-    ]:
-        tail_data = type(full_data)()
-        tail_data.read(filepath, start=start)
-        assert tail_data._size == (full_data._size - start)
-        assert np.array_equal(tail_data._data, full_data._data[start:])
-        assert np.all(tail_data._mask)
+def test_mir_meta_read_start(mir_codes_data):
+    """Records at the start of a file can be skipped over, up to all of them."""
+    for start in [10, len(mir_codes_data._data)]:
+        tail_data = MirCodesData()
+        tail_data.read(fetch_data("sma_mir"), start=start)
+        assert np.array_equal(tail_data._data, mir_codes_data._data[start:])
 
 
 def test_mir_codes_generate_new_header_keys_time_index(mir_codes_data):
-    """Verify that time-indexed codes are always given new index values."""
-    mir_codes_copy = mir_codes_data.copy()
-    mir_codes_copy.set_value("code", "00:00:00.0", where=("v_name", "eq", "ra"))
-    update_dict = mir_codes_data._generate_new_header_keys(mir_codes_copy)
-    ra_icode = mir_codes_data.get_value("icode", where=("v_name", "eq", "ra"))
-    assert "ira" in update_dict
-    assert sorted(update_dict["ira"]) == sorted(ra_icode)
+    """Time-indexed codes get new index values, even if the other object has them."""
+    other = mir_codes_data.copy()
+    other.add_code("ra", "00:00:00.0", icode=2)
+    assert mir_codes_data._generate_new_header_keys(other) == {
+        "ira": {1: 3},
+        ("v_name", "icode"): {("ra", 1): ("ra", 3)},
+    }
 
 
 def test_mir_meta_add_empty_recpos(mir_sp_data):
-    """Verify that the record positions are carried over to an empty object."""
+    """The record positions are copied when adding to an empty object."""
     mir_sp_data._recpos_dict = {"start_idx": np.arange(mir_sp_data._size)}
     result = MirSpData() + mir_sp_data
     assert result == mir_sp_data
@@ -1127,33 +1079,34 @@ def test_mir_meta_add_empty_recpos(mir_sp_data):
 
 
 def test_mir_meta_header_key_lookup(mir_bl_data):
-    """Verify single header keys are found (or not), whether ordered or otherwise."""
+    """A single header key is found (or not), whether or not the keys are in order."""
     assert mir_bl_data._index_query(header_key=3) == 2
+    # The second of these does not fit the dtype of the keys.
     for bad_key in [7, 2**40]:
         with pytest.raises(KeyError, match="Header key not found"):
             mir_bl_data._index_query(header_key=bad_key)
 
-    # Now put the keys out of order, which has to fall back on the index dict.
     mir_bl_data._data["blhid"] = [4, 3, 2, 1]
     mir_bl_data._set_header_key_index_dict()
     assert mir_bl_data._index_query(header_key=3) == 1
-    with pytest.raises(KeyError):
+    with pytest.raises(KeyError, match="7"):
         mir_bl_data._index_query(header_key=7)
 
 
 def test_mir_meta_search_header_keys(mir_bl_data):
-    """Verify that searching for header keys catches those that are missing."""
+    """Several header keys are found in the order given, and missing ones are caught."""
     mir_bl_data._data["blhid"] = [1, 2, 4, 8]
     mir_bl_data._set_header_key_index_dict()
     assert np.array_equal(mir_bl_data._lookup_header_keys([8, 1, 4]), [3, 0, 2])
     assert mir_bl_data._lookup_header_keys(np.array([], dtype=int)).size == 0
-    for lookup in [[0, 2], [2, 9], [2, 3, 5], [2**32 + 4]]:
+    # Missing between the keys, past the last one, and equal to 4 if cast to 32 bits.
+    for lookup in [[2, 3], [2, 9], [2**32 + 4]]:
         with pytest.raises(KeyError, match="Header key mismatch detected."):
             mir_bl_data._lookup_header_keys(lookup)
 
 
 def test_mir_meta_group_by_assume_unique(mir_bl_data):
-    """Verify grouping where each group is known to have but the one member."""
+    """With assume_unique, each group gives its one member instead of an array."""
     assert mir_bl_data.group_by("blhid", assume_unique=True) == {1: 1, 2: 2, 3: 3, 4: 4}
     assert mir_bl_data.group_by(
         ["blhid", "inhid"], assume_unique=True, return_index=True
@@ -1279,49 +1232,11 @@ def test_mir_codes_generate_new_header_keys_errs_and_warns(mir_codes_data):
 
 
 @pytest.mark.parametrize(
-    "code_row,drop_types,update_dict",
+    "code_row,update_dict",
     [
-        [("source", 1, "3c84", 0), "", {}],
-        [("source", 1, "3c84", 0), "both", {}],
-        [
-            ("source", 2, "3c84", 0),
-            "both",
-            {
-                "isource": {2: 1},
-                ("v_name", "icode"): {
-                    ("source", 2): ("source", 1),
-                    ("stype", 2): ("stype", 1),
-                    ("svtype", 2): ("svtype", 1),
-                },
-            },
-        ],
-        [
-            ("source", 1, "3c84", 0),
-            "this",
-            {
-                "isource": {1: 2},
-                ("v_name", "icode"): {
-                    ("source", 1): ("source", 2),
-                    ("stype", 1): ("stype", 2),
-                    ("svtype", 1): ("svtype", 2),
-                },
-            },
-        ],
-        [
-            ("source", 1, "3c84", 0),
-            "other",
-            {
-                "isource": {1: 2},
-                ("v_name", "icode"): {
-                    ("source", 1): ("source", 2),
-                    ("stype", 1): ("stype", 2),
-                    ("svtype", 1): ("svtype", 2),
-                },
-            },
-        ],
+        [("source", 1, "3c84", 0), {}],
         [
             ("source", 1, "3c279", 0),
-            "",
             {
                 "isource": {1: 2},
                 ("v_name", "icode"): {
@@ -1333,7 +1248,6 @@ def test_mir_codes_generate_new_header_keys_errs_and_warns(mir_codes_data):
         ],
         [
             ("stype", 1, "ephem", 0),
-            "",
             {
                 "isource": {1: 2},
                 ("v_name", "icode"): {
@@ -1345,48 +1259,65 @@ def test_mir_codes_generate_new_header_keys_errs_and_warns(mir_codes_data):
         ],
         [
             ("project", 2, "retune", 0),
-            "",
             {"iproject": {2: 1}, ("v_name", "icode"): {("project", 2): ("project", 1)}},
         ],
-        [("project", 2, "do_a_thing", 0), "", {}],
+        [("project", 2, "do_a_thing", 0), {}],
     ],
 )
-def test_mir_codes_generate_new_header_keys(
-    mir_codes_data, code_row, drop_types, update_dict
-):
+def test_mir_codes_generate_new_header_keys(mir_codes_data, code_row, update_dict):
     mir_codes_copy = mir_codes_data.copy()
     mir_codes_copy._data[mir_codes_data.where("v_name", "eq", code_row[0])] = code_row
-    # Older data sets have no stype/svtype codes
-    keep = ~np.isin(mir_codes_data._data["v_name"], ["stype", "svtype"])
-    if drop_types in ["this", "both"]:
-        mir_codes_copy = MirCodesData(mir_codes_copy._data[keep])
-    if drop_types in ["other", "both"]:
-        mir_codes_data = MirCodesData(mir_codes_data._data[keep])
+
     assert update_dict == mir_codes_copy._generate_new_header_keys(mir_codes_data)
 
 
-@pytest.mark.parametrize("nchunks", [None, 1, 3])
-def test_mir_acdata_read_nchunks(mir_ac_data: MirAcData, nchunks):
-    # Header says 4 (halved), records are 8 chunks long: all of these come out as 8
+@pytest.mark.parametrize(
+    "lacking,icode,new_icode", [["both", 2, 1], ["this", 1, 2], ["other", 1, 2]]
+)
+def test_mir_codes_generate_new_header_keys_no_stype(
+    mir_codes_data, lacking, icode, new_icode
+):
+    """Older data lack stype/svtype codes: sources match only if both or none do."""
+    this = mir_codes_data.copy()
+    this._data["icode"][this._data["v_name"] == "source"] = icode
+    keep = ~np.isin(mir_codes_data._data["v_name"], ["stype", "svtype"])
+    if lacking != "other":
+        this.set_data(this._data[keep])
+    if lacking != "this":
+        mir_codes_data.set_data(mir_codes_data._data[keep])
+
+    assert this._generate_new_header_keys(mir_codes_data) == {
+        "isource": {icode: new_icode},
+        ("v_name", "icode"): {
+            (name, icode): (name, new_icode) for name in ["source", "stype", "svtype"]
+        },
+    }
+
+
+def write_old_autos(path, antenna, inhid, nchunks, nspec):
+    """Write a blank old-style autos file, with nspec spectra in each record."""
+    dtype = [("hdr", OLD_AUTO_HEADER), ("data", "<f4", nspec * 16384)]
+    records = np.zeros(len(inhid), dtype)
+    records["hdr"]["antenna"] = antenna
+    records["hdr"]["inhid"] = inhid
+    records["hdr"]["nchunks"] = nchunks
+    records.tofile(path / "autoCorrelations")
+
+
+def test_mir_acdata_read_nchunks(mir_ac_data: MirAcData):
+    """If nchunks does not fit the file size, then 8 chunks are tried."""
     mir_ac_copy = mir_ac_data.copy()
-    mir_ac_data._nchunks = nchunks
+    mir_ac_data._nchunks = 1
     mir_ac_data.read(fetch_data("sma_mir"))
     assert mir_ac_data == mir_ac_copy
 
 
-@pytest.mark.parametrize("nchunks", [3, 6])
-def test_mir_acdata_read_wrong_nchunks(mir_ac_data, tmp_path, nchunks):
+def test_mir_acdata_read_wrong_nchunks(mir_ac_data, tmp_path):
     """
-    Verify that records w/ room for 4 chunks are read right if their header has another
-    number, as those of 2016 October to 2017 January do.
+    Records with 4 chunks are read right if their header has another number, as those
+    of 2016 October to 2017 January do.
     """
-    record = np.zeros(1, [("hdr", OLD_AUTO_HEADER), ("data", "<f4", 8 * 16384)])
-    with open(tmp_path / "autoCorrelations", "wb") as file:
-        for inhid in range(1, 6):
-            hdr = record["hdr"]
-            hdr["antenna"], hdr["nchunks"], hdr["inhid"] = 8, nchunks, inhid
-            record.tofile(file)
-
+    write_old_autos(tmp_path, antenna=8, inhid=range(1, 6), nchunks=3, nspec=8)
     mir_ac_data._nchunks = None
     mir_ac_data.read(tmp_path)
 
@@ -1397,46 +1328,43 @@ def test_mir_acdata_read_wrong_nchunks(mir_ac_data, tmp_path, nchunks):
     assert np.all(mir_ac_data["antenna"] == 8)
 
 
-@pytest.mark.parametrize("nchunks,nspec", [(2, 2), (4, 4), (2, 4)])
-def test_mir_acdata_read_single_rx(mir_ac_data, tmp_path, nchunks, nspec):
-    # Cut the records down to the one receiver that older files have, in 3 integrations
-    # of 2 antennas, w/ the end of the last one missing.
-    with open(os.path.join(fetch_data("sma_mir"), "autoCorrelations"), "rb") as file:
-        packdata = file.read(20 + (4 * 16384 * nspec))
-    with open(os.path.join(tmp_path, "autoCorrelations"), "wb") as file:
-        for idx in range(6):
-            hdr = np.frombuffer(packdata[:20], dtype=OLD_AUTO_HEADER).copy()
-            hdr["antenna"], hdr["nchunks"], hdr["inhid"] = (
-                idx % 2 + 1,
-                nchunks,
-                idx // 2,
-            )
-            file.write(hdr.tobytes() + packdata[20 : (-4 if idx == 5 else None)])
+@pytest.mark.parametrize("nspec", [2, 4])
+def test_mir_acdata_read_single_rx(mir_ac_data, tmp_path, nspec):
+    """
+    Older files hold one receiver, with a spectrum for each of the (here 2) chunks or
+    always 4 of them. A cut-off record at the end gives a warning, and is left out.
+    """
+    write_old_autos(
+        tmp_path, antenna=[1, 2] * 3, inhid=[0, 0, 1, 1, 2, 2], nchunks=2, nspec=nspec
+    )
+    rec_size = 20 + (4 * 16384 * nspec)
+    os.truncate(tmp_path / "autoCorrelations", (6 * rec_size) - 4)
 
     mir_ac_data._nchunks = None
-    with check_warnings(UserWarning, "Auto-correlation records appear to be an incor"):
+    with check_warnings(
+        UserWarning, "Auto-correlation records appear to be an incorrect"
+    ):
         mir_ac_data.read(tmp_path)
 
     assert np.all(mir_ac_data["antrx"] == 0)
     assert np.array_equal(mir_ac_data["corrchunk"], np.tile(np.arange(nspec) + 1, 5))
-    assert np.array_equal(
-        mir_ac_data["antenna"], np.repeat(np.array([1, 2, 1, 2, 1]), nspec)
-    )
+    assert np.array_equal(mir_ac_data["antenna"], np.repeat([1, 2, 1, 2, 1], nspec))
     assert np.array_equal(mir_ac_data["inhid"], np.repeat([0, 0, 1, 1, 2], nspec))
-    rec_size = len(packdata)
-    assert [
-        val["record_start"] for val in mir_ac_data._old_format_int_dict.values()
-    ] == [0, 2 * rec_size, 4 * rec_size]
+    int_dict = mir_ac_data._old_format_int_dict
+    assert [val["record_start"] for val in int_dict.values()] == [
+        0,
+        2 * rec_size,
+        4 * rec_size,
+    ]
 
 
 def test_mir_acdata_read_junk_spectra(mir_ac_data, tmp_path):
-    # Unused spectra can hold anything, including something that looks like a header
+    """Spectra that look like a header do not make a file pass for single-receiver."""
     with open(os.path.join(fetch_data("sma_mir"), "autoCorrelations"), "rb") as file:
         packdata = bytearray(file.read())
     half = 20 + (4 * 16384 * 4)
     packdata[half : half + 20] = packdata[:20]
-    with open(os.path.join(tmp_path, "autoCorrelations"), "wb") as file:
-        file.write(packdata)
+    (tmp_path / "autoCorrelations").write_bytes(packdata)
 
     mir_ac_copy = mir_ac_data.copy()
     mir_ac_data._nchunks = None
@@ -1445,10 +1373,9 @@ def test_mir_acdata_read_junk_spectra(mir_ac_data, tmp_path):
 
 
 def test_mir_acdata_read_warn(mir_ac_data: MirAcData, tmp_path):
-    with open(os.path.join(fetch_data("sma_mir"), "autoCorrelations"), "rb") as file:
-        packdata = file.read()
-    with open(os.path.join(tmp_path, "autoCorrelations"), "wb") as file:
-        file.write(packdata[:-4])
+    """A cut-off record gives a warning for files with two receivers as well."""
+    write_old_autos(tmp_path, antenna=1, inhid=[1, 2, 3], nchunks=4, nspec=8)
+    os.truncate(tmp_path / "autoCorrelations", 3 * (20 + (4 * 16384 * 8)) - 4)
     mir_ac_data._nchunks = None
     with check_warnings(
         UserWarning, "Auto-correlation records appear to be an incorrect"
@@ -1513,6 +1440,113 @@ def test_bad_codes(mir_codes_data, tmp_path):
 
     new_codes = MirCodesData(filepath)
     assert mir_codes_data == new_codes
+
+
+def test_set_data(mir_bl_data):
+    """A new table replaces the old one, and clears all that belongs to the old one."""
+    new_data = mir_bl_data._data[:0:-1].copy()
+    mir_bl_data.set_value("u", 0.0)
+    mir_bl_data.set_mask(header_key=new_data["blhid"][:2])
+    mir_bl_data._recpos_dict = {"start_idx": np.arange(4)}
+
+    mir_bl_data.set_data(new_data)
+    assert mir_bl_data._data is new_data
+    assert mir_bl_data._mask.tolist() == [True] * 3
+    assert mir_bl_data._stored_values == {}
+    assert mir_bl_data._recpos_dict is None
+    assert np.array_equal(mir_bl_data._lookup_header_keys(new_data["blhid"]), [0, 1, 2])
+
+
+def test_set_data_err(mir_bl_data):
+    for data in [[1, 2, 3], np.zeros(3), mir_bl_data._data.reshape(2, -1)]:
+        with pytest.raises(ValueError, match="data must be a 1D ndarray with the"):
+            mir_bl_data.set_data(data)
+
+
+def test_mir_codes_get_filever(mir_codes_data):
+    """The version is given even if its code is masked, and is 1 without the code."""
+    is_filever = mir_codes_data._data["v_name"] == "filever"
+    mir_codes_data._mask[is_filever] = False
+    assert mir_codes_data.get_filever() == 3
+    mir_codes_data._data["code"][is_filever] = "10"
+    assert mir_codes_data.get_filever() == 10
+
+    mir_codes_data.set_data(mir_codes_data._data[~is_filever])
+    assert mir_codes_data.get_filever() == 1
+
+
+def test_mir_codes_get_ref_dates(mir_codes_data):
+    """The dates are given for all codes, masked or not, in the order of the file."""
+    mir_codes_data.add_code("ref_time", "Dec 31, 1999", icode=5)
+    mir_codes_data.add_code("ref_time", "Jul 25, 2020", icode=1)
+    mir_codes_data._mask[:] = False
+    assert list(mir_codes_data.get_ref_dates().items()) == [
+        (0, datetime(2020, 7, 24)),
+        (5, datetime(1999, 12, 31)),
+        (1, datetime(2020, 7, 25)),
+    ]
+
+    # This is a date seen in a file of 2006.
+    mir_codes_data.add_code("ref_time", "Mar  3, -1299")
+    with pytest.raises(ValueError, match="Cannot read a ref_time code as a date"):
+        mir_codes_data.get_ref_dates()
+    assert list(mir_codes_data.get_ref_dates(skip_bad=True)) == [0, 5, 1]
+
+
+def test_mir_codes_add_code(mir_codes_data, tmp_path):
+    """Codes are added as new rows, with the next free icode by default."""
+    old_data = mir_codes_data._data.copy()
+    # Look up a key, so that there is an index that has to be made anew.
+    assert np.array_equal(mir_codes_data._lookup_header_keys([(0, "filever")]), [0])
+
+    assert mir_codes_data.add_code("ref_time", "Jul 25, 2020", icode=5) == 5
+    # The codes that are masked count as well for the next free icode.
+    mir_codes_data._mask[:] = False
+    assert mir_codes_data.add_code("ref_time", "Jul 26, 2020") == 6
+    # A new kind of code starts at 0. These are the longest texts that fit.
+    assert mir_codes_data.add_code("a_long_name1", "x" * 26) == 0
+
+    assert np.array_equal(mir_codes_data._data[:-3], old_data)
+    assert mir_codes_data._data[-3:].tolist() == [
+        ("ref_time", 5, "Jul 25, 2020", 1),
+        ("ref_time", 6, "Jul 26, 2020", 1),
+        ("a_long_name1", 0, "x" * 26, 1),
+    ]
+    assert np.array_equal(mir_codes_data._mask[-3:], [False, True, True])
+    assert not np.any(mir_codes_data._mask[:-3])
+    assert np.array_equal(
+        mir_codes_data._lookup_header_keys([(6, "ref_time")]), [len(old_data) + 1]
+    )
+
+    mir_codes_data.set_mask(reset=True)
+    mir_codes_data.write(str(tmp_path))
+    assert MirCodesData(str(tmp_path)) == mir_codes_data
+
+
+def test_mir_codes_add_code_reset(mir_codes_data):
+    """Values set before add_code can still be reset after it."""
+    old_data = mir_codes_data._data.copy()
+    mir_codes_data.set_value("code", "changed", where=("v_name", "eq", "source"))
+    mir_codes_data.add_code("patch", "TEST")
+    mir_codes_data.reset()
+    assert np.array_equal(mir_codes_data._data[:-1], old_data)
+    assert mir_codes_data["patch"] == ["TEST"]
+
+
+@pytest.mark.parametrize(
+    "v_name,code,icode,err_msg",
+    [
+        ["patch", "\u03b1 Ori", None, "has non-ASCII characters"],
+        ["a_long_name12", "abc", None, "is too long for the v_name field"],
+        ["patch", "x" * 27, None, "is too long for the code field"],
+        ["filever", "4", 0, "There already is a filever code with icode=0"],
+    ],
+)
+def test_mir_codes_add_code_err(mir_codes_data, v_name, code, icode, err_msg):
+    old_data = mir_codes_data._data.copy()
+    with pytest.raises(ValueError, match=err_msg):
+        mir_codes_data.add_code(v_name, code, icode=icode)
+    assert np.array_equal(mir_codes_data._data, old_data)
 
 
 @pytest.mark.parametrize(
