@@ -2144,7 +2144,11 @@ def calc_app_coords(
                 time_array, return_index=True, return_inverse=True
             )
         else:
-            # Otherwise we need to check for unique combinations of time and coords.
+            # Otherwise we need to check for unique combinations of time and coords
+            # (where a single time can be shared by several positions).
+            time_array, lon_coord, lat_coord = np.broadcast_arrays(
+                time_array, lon_coord, lat_coord
+            )
             unique_keys, unique_mask, inverse = np.unique(
                 np.column_stack([time_array, lon_coord, lat_coord]),
                 axis=0,

@@ -10,15 +10,22 @@ manipulate into a UVData object.
 """
 
 import os
+import shutil
 
 import numpy as np
 import pytest
+from astropy import constants as const
+from astropy.coordinates import SkyCoord
 
 from pyuvdata import UVData, utils
 from pyuvdata.datasets import fetch_data
 from pyuvdata.testing import check_warnings
-from pyuvdata.uvdata.mir import Mir, generate_sma_antpos_dict
-from pyuvdata.uvdata.mir_parser import MirParser
+from pyuvdata.uvdata.mir import (
+    Mir,
+    calc_delta_uvw_from_offset_illum,
+    generate_sma_antpos_dict,
+)
+from pyuvdata.uvdata.mir_parser import MirPackdataError, MirParser
 
 
 @pytest.fixture(scope="session")
@@ -27,6 +34,8 @@ def sma_mir_filt_main():
     with check_warnings(
         UserWarning,
         match=[
+            "Pre v.4 MIR file format detected",
+            "fall outside the archived doppler-tracking record",
             "> 25 ms errors detected reading in LST values from MIR data. ",
             "The lst_array is not self-consistent with the time_array and telescope ",
         ],
@@ -253,6 +262,8 @@ def test_mir_partial_read(sma_mir):
         match=[
             "Warning: a select on read keyword is set that is not supported by "
             "read_mir. This select will be done after reading the file.",
+            "Pre v.4 MIR file format detected",
+            "fall outside the archived doppler-tracking record",
             "> 25 ms errors detected reading in LST values from MIR data. ",
             "The lst_array is not self-consistent with the time_array and telescope ",
             "The lst_array is not self-consistent with the time_array and telescope ",
@@ -287,6 +298,8 @@ def test_multi_nchan_spw_read(tmp_path):
     with check_warnings(
         UserWarning,
         match=[
+            "Pre v.4 MIR file format detected",
+            "fall outside the archived doppler-tracking record",
             "> 25 ms errors detected reading in LST values from MIR data. ",
             "The lst_array is not self-consistent with the time_array and telescope ",
         ],
@@ -622,6 +635,7 @@ def test_bad_sphid(mir_data):
     mir_obj = Mir()
     with check_warnings(UserWarning, "Changing fields that tie to header keys can"):
         mir_data.sp_data["sphid"] = -1
+        mir_data.sp_data._set_header_key_index_dict()
 
     with pytest.raises(KeyError) as err:
         mir_obj._init_from_mir_parser(mir_data)
@@ -649,6 +663,107 @@ def test_bad_pol_code(mir_data):
     mir_obj._init_from_mir_parser(mir_data)
 
 
+# The pol codes written since OP-2207, and those written since MIR v8
+OP2207_POLS = ["bb", "aa", "ba", "ab"]
+V8_POLS = ["Unknown", "RR", "RL", "LR", "LL", "LH", "LV", "RH", "RV"]
+V8_POLS += ["HR", "HL", "HH", "HV", "VR", "VL", "VH", "VV"]
+
+
+def _set_pol_codes(mir_data, labels, ipol):
+    """Replace the "pol" codes (numbered in order), and set ipol for each receiver."""
+    codes = mir_data.codes_data
+    rows = np.array(
+        [("pol", icode, label, 0) for icode, label in enumerate(labels)],
+        dtype=codes._data.dtype,
+    )
+    codes._data = np.concatenate([codes._data[codes._data["v_name"] != "pol"], rows])
+    codes._mask = np.ones(len(codes._data), dtype=bool)
+    codes._set_header_key_index_dict()
+
+    bl_data = mir_data.bl_data._data
+    for rx, value in ipol.items():
+        bl_data["ipol"][bl_data["ant1rx"] == rx] = value
+
+
+@pytest.mark.filterwarnings("ignore:> 25 ms errors detected reading in LST values")
+@pytest.mark.filterwarnings("ignore:The lst_array is not self-consistent")
+@pytest.mark.parametrize(
+    "labels, ipol, split",
+    [
+        (OP2207_POLS, {0: 0, 1: 0}, False),  # OP-2207 has ipol = 0 throughout
+        (OP2207_POLS, {0: 0, 1: 0}, True),
+        (V8_POLS, {0: 11, 1: 16}, True),  # HH, VV
+    ],
+)
+def test_pol_codes_by_label(mir_data, labels, ipol, split):
+    """Dual-receiver data read the same with any pol codes as with the legacy ones."""
+    if split:
+        # Move the tuning of receiver B, so that it gets its own spectral windows
+        rx = mir_data.bl_data.get_value("ant1rx", header_key=mir_data.sp_data["blhid"])
+        mir_data.sp_data._data["gunnLO"][rx == 1] += 30.0
+        mir_data.sp_data._data["fsky"][rx == 1] += 30.0
+
+    legacy_obj = Mir()
+    legacy_obj._init_from_mir_parser(mir_data.copy())
+    _set_pol_codes(mir_data, labels, ipol)
+    mir_obj = Mir()
+    mir_obj._init_from_mir_parser(mir_data)
+
+    if split:
+        # Receiver B (yy) has the windows that are numbered 512 up
+        exp_pols = np.where(mir_obj.spw_array > 255, -6, -5)
+        assert np.array_equal(mir_obj.flex_spw_polarization_array, exp_pols)
+    else:
+        # The pol axis follows the code order, so compare in AIPS order
+        mir_obj.reorder_pols()
+        legacy_obj.reorder_pols()
+    assert mir_obj == legacy_obj
+
+
+@pytest.mark.filterwarnings("ignore:> 25 ms errors detected reading in LST values")
+@pytest.mark.parametrize(
+    "ipol, ndrop, dropped, pols",
+    [
+        ({0: 11, 1: [16, 0]}, 1, "Unknown", ["xx", "yy"]),  # HH, VV, unknown waveplate
+        ({0: 11, 1: [1, 4]}, 2, "HH", ["ll", "rr"]),  # as many of each: keep circular
+        ({0: 11, 1: 1}, 2, "HH", ["rr"]),  # one pol left: its code is still used
+    ],
+)
+def test_pol_codes_dropped(mir_data, ipol, ndrop, dropped, pols):
+    """Records with pols that UVData can't hold are dropped with a warning."""
+    _set_pol_codes(mir_data, V8_POLS, ipol)
+    mir_obj = Mir()
+    with pytest.warns(UserWarning, match=f"Dropping {ndrop} of 4 .*: {dropped}$"):
+        mir_obj._init_from_mir_parser(mir_data)
+
+    pol_arr = mir_obj.flex_spw_polarization_array
+    pol_arr = mir_obj.polarization_array if pol_arr is None else pol_arr
+    assert sorted(set(utils.polnum2str(pol_arr))) == pols
+
+
+@pytest.mark.filterwarnings("ignore:> 25 ms errors detected reading in LST values")
+@pytest.mark.filterwarnings("ignore:1 of 1 integrations fall outside the archived")
+@pytest.mark.filterwarnings("ignore:Pre v.4 MIR file format detected")
+def test_mir_hook():
+    """The hook can change the metadata, before anything in the folder is indexed."""
+    filepath = fetch_data("sma_mir")
+    seen = []
+
+    def double_tsys(mir_data):
+        seen.append((mir_data.filepath, len(mir_data._file_dict)))
+        for field in ["tsys", "tsys_rx2"]:
+            mir_data.eng_data._data[field] *= 2.0
+
+    plain, hooked = UVData(), UVData()
+    plain.read_mir(filepath, run_check=False)
+    hooked.read_mir(filepath, run_check=False, mir_hook=double_tsys)
+    assert seen == [(os.path.abspath(filepath), 0)]
+    assert np.allclose(hooked.data_array, 2.0 * plain.data_array)
+    assert np.allclose(hooked.nsample_array, plain.nsample_array / 4.0)
+
+
+@pytest.mark.filterwarnings("ignore:Pre v.4 MIR file format detected")
+@pytest.mark.filterwarnings("ignore:1 of 1 integrations fall outside the archived")
 @pytest.mark.filterwarnings("ignore:The lst_array is not self-consistent")
 @pytest.mark.filterwarnings("ignore:> 25 ms errors detected reading in LST values")
 def test_rechunk_on_read():
@@ -660,6 +775,8 @@ def test_rechunk_on_read():
     assert np.all(uv_data.channel_width == 2.288e09)
 
 
+@pytest.mark.filterwarnings("ignore:Pre v.4 MIR file format detected")
+@pytest.mark.filterwarnings("ignore:1 of 1 integrations fall outside the archived")
 @pytest.mark.filterwarnings("ignore:The lst_array is not self-consistent")
 @pytest.mark.filterwarnings("ignore:> 25 ms errors detected reading in LST values")
 @pytest.mark.parametrize(
@@ -714,7 +831,8 @@ def test_non_icrs_coord_read(mir_data):
 
 
 @pytest.mark.filterwarnings("ignore:> 25 ms errors detected reading in LST values")
-def test_dedoppler_data(mir_data, sma_mir):
+@pytest.mark.parametrize("apply_dedoppler", [True, None])
+def test_dedoppler_data(mir_data, sma_mir, apply_dedoppler):
     mir_uv = UVData()
     mir_obj = Mir()
 
@@ -729,8 +847,13 @@ def test_dedoppler_data(mir_data, sma_mir):
     mir_data.sp_data["fDDS"] = 1.0
 
     # Complete the initialization of the UVData object
-    mir_obj._init_from_mir_parser(mir_data, apply_dedoppler=True)
+    mir_obj._init_from_mir_parser(mir_data, apply_dedoppler=apply_dedoppler)
     mir_uv._convert_from_filetype(mir_obj)
+
+    # With None, the shift is only ever rounded to whole channels.
+    recpos_dict = mir_data.sp_data._recpos_dict
+    assert np.any(recpos_dict["chan_shift"] != 0)
+    assert np.any(recpos_dict["chan_frac"] != 0) == bool(apply_dedoppler)
     mir_uv.set_lsts_from_time_array()
 
     # Make sure things differ
@@ -750,7 +873,14 @@ def test_source_pos_change_warning(mir_data, tmp_path):
     with check_warnings(UserWarning, "Writing out raw data with tsys applied."):
         mir_data.write(filepath)
 
-    mir_copy = MirParser(filepath)
+    with check_warnings(
+        UserWarning,
+        [
+            "Pre v.4 MIR file format detected",
+            "fall outside the archived doppler-tracking record",
+        ],
+    ):
+        mir_copy = MirParser(filepath)
 
     # Now combine the data
     with check_warnings(
@@ -808,3 +938,259 @@ def test_spw_consistency_warning(mir_data):
         match=["Discrepancy in fres", "> 25 ms errors detected reading in LST values"],
     ):
         mir_uv._init_from_mir_parser(mir_data)
+
+
+SMA_LAT = np.deg2rad(19.8242)
+NORTH_DEC = SMA_LAT + np.deg2rad(30.0)
+
+
+def _illum_offsets(ha, dec, illum, *, ants=(1, 2), frame_pa=None):
+    """
+    Get the offset for one baseline, at app_ra = 0 so that lst = hour angle.
+
+    Entries of `illum` are (x0, y0, x1, y1), where those left off are not in the dict.
+    """
+    keys = ["x0", "y0", "x1", "y1"]
+    return calc_delta_uvw_from_offset_illum(
+        illum_dict={
+            ant: dict(zip(keys, val, strict=False)) for ant, val in illum.items()
+        },
+        ant_1_array=np.array(ants[:1]),
+        ant_2_array=np.array(ants[1:]),
+        app_ra=np.zeros(1),
+        app_dec=np.full(1, dec),
+        frame_pa=frame_pa,
+        lst_array=np.full(1, ha),
+        telescope_lat=SMA_LAT,
+    )
+
+
+@pytest.mark.parametrize(
+    "ha,dec,exp",
+    [
+        # Transit south of the zenith: +El is north (+v), and +Az is west (-u)
+        [0.0, SMA_LAT - np.deg2rad(30.0), [-0.3, 1.0, 0.0]],
+        # Transit north of the zenith: both are flipped
+        [0.0, NORTH_DEC, [0.3, -1.0, 0.0]],
+        # Parallactic angle of +90 deg, zenith due east: +El is east, and +Az is north
+        [np.arccos(np.tan(SMA_LAT) / np.tan(NORTH_DEC)), NORTH_DEC, [1.0, 0.3, 0.0]],
+    ],
+)
+def test_illum_offset_sky_direction(ha, dec, exp):
+    """An offset of ant 2 on the dish has the right direction on the sky."""
+    d_uvw = _illum_offsets(ha, dec, {2: (0.3, 1.0, 0.0, 0.0)})
+    np.testing.assert_allclose(d_uvw, [exp], atol=1e-9)
+
+
+def test_illum_offset_model():
+    """The offset is that of ant 2 - ant 1, where x1 and y1 rotate with elevation."""
+    import erfa
+
+    ha, dec = np.deg2rad([-45.0, -5.0])
+    illum = {1: (0.1, 0.2, -0.3, 0.4), 2: (-0.5, 0.6, 0.7, -0.9)}
+    x0, y0, x1, y1 = np.subtract(illum[2], illum[1])
+    _, el = erfa.hd2ae(ha, dec, SMA_LAT)
+    x = x0 + x1 * np.cos(el) + y1 * np.sin(el)
+    y = y0 - x1 * np.sin(el) + y1 * np.cos(el)
+    q = erfa.pas(0.0, dec, ha, SMA_LAT)
+    exp = [-x * np.cos(q) + y * np.sin(q), x * np.sin(q) + y * np.cos(q), 0.0]
+    np.testing.assert_allclose(_illum_offsets(ha, dec, illum), [exp], atol=1e-12)
+
+
+def test_illum_offset_frame_pa():
+    """The offset is rotated by frame_pa in the same way as calc_uvw rotates uvws."""
+    ha, dec = np.deg2rad([30.0, -5.0])
+    illum = {2: (0.4, 0.3, 0.0, 0.0)}
+    frame_pa = np.array([0.3])
+    expected = utils.phasing.calc_uvw(
+        uvw_array=_illum_offsets(ha, dec, illum),
+        old_frame_pa=np.zeros(1),
+        frame_pa=frame_pa,
+        use_ant_pos=False,
+    )
+    d_uvw = _illum_offsets(ha, dec, illum, frame_pa=frame_pa)
+    np.testing.assert_allclose(d_uvw, expected, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "illum,ants,err_type,err_msg",
+    [
+        [{2: (1.0,)}, (1, 2), KeyError, "Invalid keys in illum_dict."],
+        [{42: (1.0, 0.0, 0.0, 0.0)}, (1, 2), ValueError, "Ant numbers in illum"],
+        [{2: (1.0, 0.0, 0.0, 0.0)}, (42, 2), ValueError, "Values in ant_1_array out"],
+        [{2: (1.0, 0.0, 0.0, 0.0)}, (1, 42), ValueError, "Values in ant_2_array out"],
+    ],
+)
+def test_illum_offset_errors(illum, ants, err_type, err_msg):
+    with pytest.raises(err_type, match=err_msg):
+        _illum_offsets(0.0, 0.0, illum, ants=ants)
+
+
+# The warnings that are always raised when reading the test file
+READ_WARNINGS = [
+    "Pre v.4 MIR file format detected",
+    "fall outside the archived doppler-tracking record",
+    "> 25 ms errors detected reading in LST values from MIR data. ",
+    "The lst_array is not self-consistent with the time_array and telescope ",
+]
+
+
+def test_read_mir_illum_dict(sma_mir):
+    """Reading with illum_dict shifts the uvws, and notes it in the history."""
+    illum_dict = {
+        ant: {"x0": 0.05 * ant, "y0": -0.02 * ant, "x1": 0.1, "y1": -0.3}
+        for ant in sma_mir.telescope.antenna_numbers
+    }
+    uv = UVData()
+    # There is only a warning about a mix of receivers when more than one is read.
+    with check_warnings(UserWarning, match=READ_WARNINGS):
+        uv.read(fetch_data("sma_mir"), illum_dict=illum_dict, receivers=["230"])
+    rx_warning = "Data from more than one receiver are present, but the uvw"
+    with check_warnings(UserWarning, match=READ_WARNINGS + [rx_warning]):
+        uv.read(fetch_data("sma_mir"), illum_dict=illum_dict)
+
+    expected = calc_delta_uvw_from_offset_illum(
+        illum_dict=illum_dict,
+        ant_1_array=sma_mir.ant_1_array,
+        ant_2_array=sma_mir.ant_2_array,
+        app_ra=sma_mir.phase_center_app_ra,
+        app_dec=sma_mir.phase_center_app_dec,
+        frame_pa=sma_mir.phase_center_frame_pa,
+        lst_array=uv.lst_array,
+        telescope_lat=sma_mir.telescope.location.lat.rad,
+    )
+    np.testing.assert_allclose(uv.uvw_array - sma_mir.uvw_array, expected, atol=1e-9)
+    assert "illumination offset corrections to uvw coordinates" in uv.history
+
+    # Everything else is the same (the LSTs of sma_mir are set from the times)
+    uv.uvw_array = sma_mir.uvw_array
+    uv.history = sma_mir.history
+    uv.set_lsts_from_time_array()
+    assert uv == sma_mir
+
+
+@pytest.mark.filterwarnings("ignore:Pre v.4 MIR file format detected")
+@pytest.mark.filterwarnings("ignore:1 of 1 integrations fall outside the archived")
+@pytest.mark.filterwarnings("ignore:The lst_array is not self-consistent")
+@pytest.mark.filterwarnings("ignore:> 25 ms errors detected reading in LST values")
+def test_fix_tsys_on_read(sma_mir):
+    """Using fix_tsys on read changes the data of the receiver that it names."""
+    fixed = UVData()
+    fixed.read(fetch_data("sma_mir"), fix_tsys={0: [1]})
+
+    # Two antennas, so antenna 1 takes antenna 4's value, on RxA (the first pol) only
+    mir_data = MirParser(fetch_data("sma_mir"))
+    tsys_1, tsys_4 = mir_data.eng_data["tsys"]
+    good = sma_mir.data_array != 0
+    ratio = fixed.data_array[good] / sma_mir.data_array[good]
+    pol_idx = np.indices(sma_mir.data_array.shape)[2]
+    expected = np.where(pol_idx == 0, (tsys_4 / tsys_1) ** 0.5, 1.0)
+    np.testing.assert_allclose(ratio, expected[good], rtol=1e-6)
+
+
+@pytest.mark.parametrize("load_unflagged", [True, False])
+def test_read_mir_load_unflagged(mir_data, sma_mir, tmp_path, load_unflagged):
+    """Flagged records are left out when reading, unless they are asked for."""
+    filepath = os.path.join(tmp_path, "flagged")
+    # Mark the first chunk as bad, using the operator flag of the online system.
+    mir_data.sp_data.set_value("flags", 262144, where=("corrchunk", "eq", 1))
+    mir_data.write(filepath, load_data=True)
+
+    uv = UVData()
+    with check_warnings(UserWarning, match=READ_WARNINGS):
+        uv.read_mir(filepath, load_unflagged=load_unflagged)
+
+    flagged = np.isin(sma_mir.flex_spw_id_array, [-1, 1])
+    keep = ~flagged if load_unflagged else slice(None)
+    assert np.array_equal(uv.spw_array, np.unique(sma_mir.flex_spw_id_array[keep]))
+    for func in [np.all, np.any]:
+        assert np.array_equal(func(uv.flag_array, axis=(0, 2)), flagged[keep])
+    np.testing.assert_allclose(
+        uv.data_array[:, ~flagged[keep]], sma_mir.data_array[:, ~flagged]
+    )
+
+
+def test_read_mir_fix_int_dict(sma_mir, tmp_path):
+    """A file whose integrations are not where the metadata put them is repairable."""
+    filepath = os.path.join(tmp_path, "shifted")
+    shutil.copytree(fetch_data("sma_mir"), filepath)
+    # Put an empty integration, which the metadata know nothing of, ahead of the rest.
+    with open(os.path.join(filepath, "sch_read"), "rb") as file:
+        packdata = file.read()
+    with open(os.path.join(filepath, "sch_read"), "wb") as file:
+        file.write(np.array([99, 0], dtype="<i4").tobytes() + packdata)
+
+    uv = UVData()
+    with (
+        check_warnings(UserWarning, match=READ_WARNINGS[:3]),
+        pytest.raises(MirPackdataError, match="fix_int_dict=True"),
+    ):
+        uv.read_mir(filepath)
+
+    with check_warnings(UserWarning, match=READ_WARNINGS):
+        uv.read_mir(filepath, fix_int_dict=True)
+    for attr in ["data_array", "flag_array", "nsample_array"]:
+        assert np.array_equal(getattr(uv, attr), getattr(sma_mir, attr))
+
+
+def test_read_mir_multi_file_otf(sma_mir, tmp_path):
+    """Read two files at once, where the second is an OTF scan of another source."""
+    filepath = os.path.join(tmp_path, "otf")
+    offsets = (300.0, -200.0)
+    with check_warnings(UserWarning, match=READ_WARNINGS[:2]):
+        mir_data = MirParser(fetch_data("sma_mir"))
+    mir_data.in_data["obsmode"] = 3
+    mir_data.in_data["offx"], mir_data.in_data["offy"] = offsets
+    mir_data.in_data["mjd"] += 10.0 / 86400.0
+    mir_data.codes_data.set_value("code", "otf_src", where=("v_name", "eq", "source"))
+    # Files are only concatenated if none of their metadata are duplicated
+    for attr, field in {"bl": "ampave", "sp": "tau0", "we": "Tamb"}.items():
+        getattr(mir_data, attr + "_data")[field] += 1
+    mir_data.eng_data["ambient_load_temperature"] += 1
+    mir_data.write(filepath, load_data=True)
+
+    # Only `read_mir` combines the files up front, `read` handles them one at a time
+    warn_list = READ_WARNINGS[:2] + READ_WARNINGS
+    warn_list += ["SMA OTF detected, adjusting phase centers."]
+    file_list = [os.path.abspath(fetch_data("sma_mir")), filepath]
+    hooked = []
+    uv = UVData()
+    with check_warnings(UserWarning, match=warn_list):
+        uv.read_mir(file_list, mir_hook=lambda mir: hooked.append(mir.filepath))
+    assert hooked == file_list  # the hook is called for each file
+
+    otf = uv.time_array > uv.time_array.min()
+    assert (uv.Ntimes, uv.Nblts, otf.sum()) == (2, 2 * sma_mir.Nblts, sma_mir.Nblts)
+
+    # The integration from the first file is the same as when it is read on its own
+    for attr in ["uvw_array", "data_array", "flag_array", "phase_center_app_ra"]:
+        assert np.array_equal(getattr(uv, attr)[~otf], getattr(sma_mir, attr)), attr
+
+    # The OTF integration gets its own phase center, displaced by the recorded offsets
+    # (the positions recorded in the test file are themselves only good to ~0.5")
+    cat_entry = uv.phase_center_catalog[uv.phase_center_id_array[otf][0]]
+    assert cat_entry["cat_name"] == "otf_src"
+    assert cat_entry["info_source"] == "pyuvdata-generated (OTF)"
+    ref_entry = sma_mir.phase_center_catalog[1]
+    old_pos = SkyCoord(ref_entry["cat_lon"], ref_entry["cat_lat"], unit="rad")
+    new_pos = SkyCoord(cat_entry["cat_lon"], cat_entry["cat_lat"], unit="rad")
+    sep = old_pos.separation(new_pos).arcsec
+    pa = old_pos.position_angle(new_pos).rad
+    np.testing.assert_allclose([sep * np.sin(pa), sep * np.cos(pa)], offsets, atol=1)
+
+    # The apparent coordinates match the new phase center, and the visibilities have
+    # been rotated to it, following the change in w
+    uv_check = uv.copy()
+    uv_check._set_app_coords_helper()
+    for attr in ["app_ra", "app_dec", "frame_pa"]:
+        np.testing.assert_allclose(
+            getattr(uv, "phase_center_" + attr)[otf],
+            getattr(uv_check, "phase_center_" + attr)[otf],
+            atol=1e-9,
+        )
+    delta_w = uv.uvw_array[otf, 2] - sma_mir.uvw_array[:, 2]
+    assert np.all(np.abs(delta_w) > 1e-3)
+    phasor = np.exp(-2j * np.pi * np.outer(delta_w, uv.freq_array) / const.c.value)
+    np.testing.assert_allclose(
+        uv.data_array[otf], sma_mir.data_array * phasor[:, :, None], rtol=1e-5
+    )

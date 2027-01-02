@@ -1981,23 +1981,27 @@ def test_calc_app_coords_time_obj():
 
 
 @pytest.mark.parametrize(
-    "pos_idx",
+    "pos_idx,time_offset",
     [
-        [0, 0, 1, 1],  # position changes from one time to the next
-        [0, 1, 0, 1],  # two positions at each time
-        [0, 0, 1, 0],  # a position comes back at a later time, alongside another
+        [[0, 0, 1, 1], [0.0, 0.0, 0.1, 0.1]],  # position changes between times
+        [[0, 1, 0, 1], [0.0, 0.0, 0.1, 0.1]],  # two positions at each time
+        # a position comes back at a later time, alongside another
+        [[0, 0, 1, 0], [0.0, 0.0, 0.1, 0.1]],
+        [[1, 0], 0.0],  # two positions at one time, given as a float...
+        [[1, 0], [0.0]],  # ...or as an array of length 1
     ],
 )
-def test_calc_app_coords_shared_time(pos_idx):
-    # A position per row, two rows per time, matches computing every row on its own
-    # (which all_times_unique=True forces).
+def test_calc_app_coords_shared_time(pos_idx, time_offset):
+    # A position per row, w/ times shared between rows, matches computing every row on
+    # its own (which all_times_unique=True forces).
     kwargs = {
         "lon_coord": np.array([0.1, 0.2])[pos_idx],
         "lat_coord": np.array([0.3, 0.4])[pos_idx],
-        "time_array": 2454600.0 + np.array([0.0, 0.0, 0.1, 0.1]),
+        "time_array": 2454600.0 + np.array(time_offset),
         "telescope_loc": EarthLocation.from_geodetic(lon=0, lat=1 * units.rad),
     }
     app_ra, app_dec = phs_utils.calc_app_coords(**kwargs)
+    assert app_ra.shape == app_dec.shape == (len(pos_idx),)
     check_ra, check_dec = phs_utils.calc_app_coords(**kwargs, all_times_unique=True)
     np.testing.assert_allclose(app_ra, check_ra, rtol=0, atol=utils.RADIAN_TOL)
     np.testing.assert_allclose(app_dec, check_dec, rtol=0, atol=utils.RADIAN_TOL)
@@ -2011,6 +2015,8 @@ def test_uvw_track_generator_errs():
         utils.uvw_track_generator(telescope_loc=(0, 0, 0), telescope_frame="MCMF")
 
 
+@pytest.mark.filterwarnings("ignore:Pre v.4 MIR file format detected")
+@pytest.mark.filterwarnings("ignore:1 of 1 integrations fall outside the archived")
 @pytest.mark.parametrize("flip_u", [False, True])
 @pytest.mark.parametrize("use_uvw", [False, True])
 @pytest.mark.parametrize("use_earthloc", [False, True])
